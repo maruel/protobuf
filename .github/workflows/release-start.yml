@@ -34,10 +34,10 @@ jobs:
       actions: read
       contents: write
     steps:
-      - uses: actions/checkout@v7.0.0
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7.0.0
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
@@ -46,4 +46,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >-
           go tool release
-          publish-module "$VERSION" --commit "$COMMIT" --branch "$RELEASE_BRANCH" --require-ci checks.yml
+          publish-module "$VERSION" --commit "$COMMIT" --branch "$RELEASE_BRANCH" --require-ci ci.yml
