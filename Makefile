@@ -5,7 +5,7 @@ LINTER := .lint/custom-gcl
 
 help:
 	@printf '%s\n' 'make fix     Tidy the module and apply lint and formatting fixes' \
-	               'make verify  Check Go source, module files, and CI workflows' \
+	               'make verify  Check Go source, module files, release notes, and CI workflows' \
 	               'make test    Run race tests, coverage, and benchmark smoke checks'
 
 # Rebuild when the pinned linter, plugins, or Go toolchain changes.
@@ -26,6 +26,7 @@ fix: lint-tool
 	@$(LINTER) run --fix ./...
 
 verify: lint-tool
+	@go tool release check
 	@go mod tidy -diff
 	@go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 	@$(LINTER) run ./...

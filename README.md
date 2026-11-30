@@ -12,7 +12,7 @@ writing compressed event streams and opening a specific day's file.
 
 ## Development
 
-Run `make verify` to check Go source, formatting, module files, and the CI
-workflow. Run `make fix` to tidy module files and apply lint and formatting fixes.
+Run `make verify` to check Go source, formatting, module files, release notes,
+and CI workflows. Run `make fix` to tidy module files and apply lint and formatting fixes.
 `make test` runs race tests with coverage and executes each benchmark once.
 The first lint run builds the pinned linter and its plugins.
