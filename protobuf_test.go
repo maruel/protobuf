@@ -14,6 +14,62 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+type testMillis struct{ ms int64 } //nolint:recvcheck // Marshaling reads a value and unmarshaling updates its pointer.
+
+func (m testMillis) MarshalProtoInt64() int64 { return m.ms }
+
+func (m *testMillis) UnmarshalProtoInt64(n int64) error {
+	if n == -1 {
+		return errors.New("reserved millisecond")
+	}
+	m.ms = n
+	return nil
+}
+
+type testCode []byte
+
+func (c testCode) MarshalText() ([]byte, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if string(c) == "!" {
+		return nil, errors.New("reserved code")
+	}
+	return append([]byte{'x'}, c...), nil
+}
+
+func (c *testCode) UnmarshalText(b []byte) error {
+	if len(b) == 0 {
+		*c = nil
+		return nil
+	}
+	if b[0] != 'x' {
+		return errors.New("invalid code")
+	}
+	*c = bytes.Clone(b[1:])
+	return nil
+}
+
+// ScalarEvent shares a name with the external description test fixture.
+type ScalarEvent struct {
+	Time  testMillis   `protobuf:"1,int64"`
+	Delta []testMillis `protobuf:"2,int64,zigzag"`
+	At    *testMillis  `protobuf:"3,int64"`
+	Code  testCode     `protobuf:"4,text"`
+	Raw   testCode     `protobuf:"5"`
+	Tags  []testCode   `protobuf:"6,text"`
+}
+
+type invalidInt64Codec struct {
+	V string `protobuf:"1,int64"`
+}
+type invalidTextCodec struct {
+	V string `protobuf:"1,text"`
+}
+type ambiguousCodec struct {
+	V testCode `protobuf:"1,text,int64"`
+}
+
 type wireBytes []byte
 
 type wireEvent struct {
@@ -48,6 +104,24 @@ func TestAppend(t *testing.T) {
 	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
+		t.Run("custom scalars", func(t *testing.T) {
+			t.Parallel()
+			v := ScalarEvent{Time: testMillis{150}, Delta: []testMillis{{-2}, {0}}, At: &testMillis{}, Code: testCode("a"), Raw: testCode("a"), Tags: []testCode{{'b'}, {}}}
+			want := []byte{8, 150, 1, 18, 2, 3, 0, 24, 0, 34, 2, 'x', 'a', 42, 1, 'a', 50, 2, 'x', 'b', 50, 1, 'x'}
+			for _, input := range []any{v, &v} {
+				got, err := Append(nil, input)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("Append(%T) = %x, %v, want %x", input, got, err, want)
+				}
+			}
+			// An empty custom code encodes as "x", while empty native bytes are omitted.
+			if b, err := Append(nil, ScalarEvent{Code: testCode{}, Raw: testCode{}}); err != nil || !bytes.Equal(b, []byte{34, 1, 'x'}) {
+				t.Fatalf("empty code and raw bytes = %x, %v", b, err)
+			}
+			if b, err := Append(nil, ScalarEvent{}); err != nil || len(b) != 0 {
+				t.Fatalf("zero = %x, %v", b, err)
+			}
+		})
 		t.Run("protoc", func(t *testing.T) {
 			t.Parallel()
 			want, v := wireFixture(t)
@@ -99,6 +173,8 @@ func TestAppend(t *testing.T) {
 			v    any
 			err  string
 		}{
+			{name: "text marshal error", v: ScalarEvent{Time: testMillis{2}, Code: testCode("!")}, err: "Code: reserved code"},
+			{name: "invalid custom UTF-8", v: ScalarEvent{Tags: []testCode{{0xff}}}, err: "Tags: invalid UTF-8"},
 			{name: "nil message", v: (*wireDetail)(nil), err: "expected a named struct or non-nil pointer"},
 			{name: "non-message value", v: true, err: "not a named struct"},
 			{name: "cyclic message", v: &cycle, err: "message nesting exceeds 100"},
@@ -123,6 +199,15 @@ func TestUnmarshal(t *testing.T) {
 	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
+		t.Run("custom scalars", func(t *testing.T) {
+			t.Parallel()
+			data := []byte{8, 150, 1, 18, 2, 3, 0, 16, 4, 24, 0, 34, 2, 'x', 'a', 42, 1, 'a', 50, 2, 'x', 'b', 50, 1, 'x'}
+			want := ScalarEvent{Time: testMillis{150}, Delta: []testMillis{{-2}, {0}, {2}}, At: &testMillis{}, Code: testCode("a"), Raw: testCode("a"), Tags: []testCode{{'b'}, {}}}
+			var got ScalarEvent
+			if err := Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("Unmarshal = %+v, %v, want %+v", got, err, want)
+			}
+		})
 		t.Run("protoc", func(t *testing.T) {
 			t.Parallel()
 			b, want := wireFixture(t)
@@ -185,6 +270,23 @@ func TestUnmarshal(t *testing.T) {
 	})
 	t.Run("error", func(t *testing.T) {
 		t.Parallel()
+		t.Run("custom scalars preserve destination", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				data []byte
+				want string
+			}{
+				{[]byte{8, 1, 18, 1, 1}, "Delta: reserved millisecond"},
+				{[]byte{8, 1, 34, 1, '!'}, "Code: invalid code"},
+				{[]byte{8, 1, 34, 1, 0xff}, "Code: invalid UTF-8"},
+			} {
+				got := ScalarEvent{Code: testCode("kept")}
+				checkErrorContains(t, Unmarshal(tc.data, &got), tc.want)
+				if !reflect.DeepEqual(got, ScalarEvent{Code: testCode("kept")}) {
+					t.Fatalf("destination changed to %+v", got)
+				}
+			}
+		})
 		t.Run("invalid destination", func(t *testing.T) {
 			t.Parallel()
 			checkErrorContains(t, Unmarshal(nil, (*wireDetail)(nil)), "expected a non-nil pointer")
@@ -289,6 +391,23 @@ func TestSchema(t *testing.T) {
 	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
+		t.Run("custom scalars", func(t *testing.T) {
+			t.Parallel()
+			const want = `syntax = "proto3";
+
+message ScalarEvent {
+  int64 Time = 1;
+  repeated sint64 Delta = 2;
+  optional int64 At = 3;
+  string Code = 4;
+  bytes Raw = 5;
+  repeated string Tags = 6;
+}
+`
+			if got, err := Schema[ScalarEvent](); err != nil || got != want {
+				t.Fatalf("schema = %q, %v, want %q", got, err, want)
+			}
+		})
 		type schemaChild struct {
 			Valid bool `protobuf:"1,name=valid"`
 		}
@@ -393,6 +512,9 @@ message schemaChild {
 			schema func() (string, error)
 			err    string
 		}{
+			{name: "int64 requires codec", schema: Schema[invalidInt64Codec], err: "implement Int64Marshaler"},
+			{name: "text requires codec", schema: Schema[invalidTextCodec], err: "implement encoding.TextMarshaler"},
+			{name: "ambiguous codecs", schema: Schema[ambiguousCodec], err: "invalid or duplicate protobuf option"},
 			{name: "reserved field number", schema: Schema[reserved], err: `invalid protobuf field number "19000"`},
 			{name: "out of range field number", schema: Schema[tooLarge], err: `invalid protobuf field number "536870912"`},
 			{name: "duplicate field number", schema: Schema[duplicateNumber], err: "duplicate field number 1"},

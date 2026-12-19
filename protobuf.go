@@ -14,6 +14,16 @@
 // uint16. A byte slice is one bytes field, and a slice of byte slices is
 // repeated bytes. Repeated numeric and Boolean fields use packed encoding.
 //
+// The int64 tag option uses [Int64Marshaler] and [Int64Unmarshaler] to
+// represent a custom value as int64 (sint64 with zigzag). The text option
+// uses [encoding.TextMarshaler] and [encoding.TextUnmarshaler] for a UTF-8
+// string. The value must implement marshaling and its pointer must implement
+// unmarshaling. For a slice other than a byte slice, the option applies to
+// each element, even when the slice type itself implements the codec.
+// Without these options, methods do not affect the wire format.
+// As with native scalars, a non-pointer Go zero value is omitted. Codecs must
+// map the protobuf default back to the Go zero value.
+//
 // Pointers to scalars and byte slices track explicit presence. A struct field
 // always encodes a submessage. A pointer to a struct omits the submessage when
 // nil. Repeated message elements may be values or non-nil pointers. Keep field
@@ -27,6 +37,7 @@ package protobuf
 
 import (
 	"cmp"
+	"encoding"
 	"errors"
 	"fmt"
 	"iter"
@@ -39,6 +50,18 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
+
+// Int64Marshaler supplies the signed scalar for a field tagged with int64.
+// The Go zero value must encode as zero.
+type Int64Marshaler interface {
+	MarshalProtoInt64() int64
+}
+
+// Int64Unmarshaler sets a value from a field tagged with int64.
+// Returning an error rejects the message.
+type Int64Unmarshaler interface {
+	UnmarshalProtoInt64(value int64) error
+}
 
 // Append appends a struct's proto3 encoding to dst. Pass nil to start with an
 // empty destination. On error it returns dst at its original length. The
@@ -78,14 +101,11 @@ func Unmarshal(data []byte, dst any) error {
 // Schema returns a standalone proto3 definition for the named struct type T
 // and the message types it references. Definitions use the Go type names.
 func Schema[T any]() (string, error) {
-	m, err := messageFor(reflect.TypeFor[T]())
+	d, err := Describe(reflect.TypeFor[T]())
 	if err != nil {
 		return "", err
 	}
-	var b strings.Builder
-	b.WriteString("syntax = \"proto3\";\n")
-	m.writeSchema(&b, make(map[*message]struct{}))
-	return b.String(), nil
+	return d.Proto3(), nil
 }
 
 // Field is one occurrence of a field in a protobuf message's wire encoding.
@@ -197,7 +217,7 @@ func buildMessage(t reflect.Type, seen map[string]*message) (*message, error) {
 		}
 		return m, nil
 	}
-	m := &message{typ: t, byNumber: make(map[protowire.Number]int)}
+	m := &message{typ: t}
 	seen[name] = m
 	names := make(map[string]struct{})
 	for i := range t.NumField() {
@@ -210,16 +230,12 @@ func buildMessage(t reflect.Type, seen map[string]*message) (*message, error) {
 		if err != nil {
 			return nil, fmt.Errorf("protobuf: %v.%s: %w", t, sf.Name, err)
 		}
-		if _, ok := m.byNumber[f.number]; ok {
-			return nil, fmt.Errorf("protobuf: %v has duplicate field number %d", t, f.number)
-		}
 		// protoc checks JSON names case-insensitively after camel-casing.
 		key := strings.ToLower(strings.ReplaceAll(f.name, "_", ""))
 		if _, ok := names[key]; ok {
 			return nil, fmt.Errorf("protobuf: %v has conflicting JSON names for field %q", t, f.name)
 		}
 		names[key] = struct{}{}
-		m.byNumber[f.number] = len(m.fields)
 		m.fields = append(m.fields, f)
 	}
 	if len(m.fields) == 0 && t.NumField() != 0 {
@@ -228,8 +244,13 @@ func buildMessage(t reflect.Type, seen map[string]*message) (*message, error) {
 	slices.SortFunc(m.fields, func(a, b field) int {
 		return cmp.Compare(a.number, b.number)
 	})
+	m.byNumber = make(map[protowire.Number]int, len(m.fields))
 	for i := range m.fields {
-		m.byNumber[m.fields[i].number] = i
+		n := m.fields[i].number
+		if i > 0 && m.fields[i-1].number == n {
+			return nil, fmt.Errorf("protobuf: %v has duplicate field number %d", t, n)
+		}
+		m.byNumber[n] = i
 	}
 	return m, nil
 }
@@ -246,8 +267,11 @@ func buildField(sf *reflect.StructField, index int, tag string, seen map[string]
 	}
 	f := field{name: sf.Name, number: num, index: index}
 	var named, zigzag bool
+	var codec string
 	for _, option := range parts[1:] {
 		switch {
+		case (option == "int64" || option == "text") && codec == "":
+			codec = option
 		case option == "zigzag" && !zigzag:
 			zigzag = true
 		case strings.HasPrefix(option, "name=") && !named:
@@ -270,9 +294,23 @@ func buildField(sf *reflect.StructField, index int, tag string, seen map[string]
 	if pointer {
 		t = t.Elem()
 	}
-	f.kind = scalarKind(t)
+	switch codec {
+	case "int64":
+		if !t.Implements(reflect.TypeFor[Int64Marshaler]()) || !reflect.PointerTo(t).Implements(reflect.TypeFor[Int64Unmarshaler]()) {
+			return field{}, fmt.Errorf("int64 requires %v to implement Int64Marshaler and *%v to implement Int64Unmarshaler", t, t)
+		}
+		f.kind = protoreflect.Int64Kind
+	case "text":
+		if !t.Implements(reflect.TypeFor[encoding.TextMarshaler]()) || !reflect.PointerTo(t).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+			return field{}, fmt.Errorf("text requires %v to implement encoding.TextMarshaler and *%v to implement encoding.TextUnmarshaler", t, t)
+		}
+		f.kind = protoreflect.StringKind
+	default:
+		f.kind = scalarKind(t)
+	}
+	f.custom = codec != ""
 	switch {
-	case t.Kind() == reflect.Struct:
+	case !f.custom && t.Kind() == reflect.Struct:
 		f.kind = protoreflect.MessageKind
 		f.message, err = buildMessage(t, seen)
 		if err != nil {

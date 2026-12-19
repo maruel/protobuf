@@ -118,6 +118,13 @@ type Reader struct {
 	// before use. Reset or replace it only between calls.
 	Src *bufio.Reader
 
+	// MaxRecordSize limits the encoded message size in bytes, excluding the
+	// length prefix. Set it only between calls. Values less than or equal to
+	// zero use the default limit of 2 GiB minus one byte, which also caps any
+	// positive limit. An oversized record leaves [Reader.Src] positioned at
+	// its body, which may already be buffered.
+	MaxRecordSize int
+
 	schemas schemaCache
 	buf     []byte
 }
@@ -253,11 +260,15 @@ func (r *Reader) readSize() (int, error) {
 		return 0, io.EOF
 	case err != nil:
 		return 0, fmt.Errorf("protobuf: read record size: %w", err)
-	case n > maxRecordSize:
-		return 0, fmt.Errorf("protobuf: record size %d exceeds %d bytes", n, maxRecordSize)
-	default:
-		return int(n), nil
 	}
+	limit := uint64(maxRecordSize)
+	if r.MaxRecordSize > 0 {
+		limit = min(limit, uint64(r.MaxRecordSize))
+	}
+	if n > limit {
+		return 0, fmt.Errorf("protobuf: record size %d exceeds %d bytes", n, limit)
+	}
+	return int(n), nil //nolint:gosec // The limit never exceeds math.MaxInt32.
 }
 
 func (r *Reader) readChunk(n int) (RawMessage, error) {

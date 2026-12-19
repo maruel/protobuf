@@ -157,6 +157,15 @@ func TestReader(t *testing.T) {
 		t.Parallel()
 		t.Run("valid", func(t *testing.T) {
 			t.Parallel()
+			t.Run("record at the limit", func(t *testing.T) {
+				t.Parallel()
+				b := []byte{0x08, 7}
+				r := NewReader(framedRecords(b))
+				r.MaxRecordSize = len(b)
+				if got, err := r.ReadRaw(); err != nil || !bytes.Equal(got, b) {
+					t.Fatalf("ReadRaw = %x, %v, want %x, nil", got, err, b)
+				}
+			})
 			t.Run("continues after EOF", func(t *testing.T) {
 				t.Parallel()
 				var src bytes.Buffer
@@ -195,6 +204,20 @@ func TestReader(t *testing.T) {
 		})
 		t.Run("error", func(t *testing.T) {
 			t.Parallel()
+			t.Run("record above the configured limit", func(t *testing.T) {
+				t.Parallel()
+				b := []byte{0x08, 7}
+				r := NewReader(framedRecords(b))
+				r.MaxRecordSize = 1
+				m, err := r.ReadRaw()
+				checkErrorContains(t, err, "record size 2 exceeds 1 bytes")
+				if m != nil {
+					t.Fatalf("ReadRaw returned a partial message %x", m)
+				}
+				if got, err := io.ReadAll(io.LimitReader(r.Src, int64(len(b))+1)); err != nil || !bytes.Equal(got, b) {
+					t.Fatalf("unread body = %x, %v, want %x, nil", got, err, b)
+				}
+			})
 			for _, tt := range []struct {
 				name string
 				data []byte
@@ -225,6 +248,7 @@ func TestReader(t *testing.T) {
 			t.Run("empty record", func(t *testing.T) {
 				t.Parallel()
 				r := NewReader(framedRecords(nil, []byte{0x08, 9}))
+				r.MaxRecordSize = 2
 				var dst bytes.Buffer
 				if n, err := r.ReadRawTo(&dst); n != 0 || err != nil || dst.Len() != 0 {
 					t.Fatalf("empty record = %d, %v, destination %x", n, err, dst.Bytes())
@@ -279,6 +303,19 @@ func TestReader(t *testing.T) {
 		})
 		t.Run("error", func(t *testing.T) {
 			t.Parallel()
+			t.Run("record above the configured limit", func(t *testing.T) {
+				t.Parallel()
+				src := strings.NewReader("\x08\x07")
+				// Return the length prefix by itself so prefix buffering cannot read the body.
+				r := NewReader(io.MultiReader(strings.NewReader("\x02"), src))
+				r.MaxRecordSize = 1
+				var dst bytes.Buffer
+				n, err := r.ReadRawTo(&dst)
+				checkErrorContains(t, err, "record size 2 exceeds 1 bytes")
+				if n != 0 || dst.Len() != 0 || src.Len() != 2 {
+					t.Fatalf("ReadRawTo wrote %d bytes (%x) and left %d source bytes unread", n, dst.Bytes(), src.Len())
+				}
+			})
 			t.Run("nil destination", func(t *testing.T) {
 				t.Parallel()
 				r := NewReader(framedRecords([]byte{0x08, 7}))

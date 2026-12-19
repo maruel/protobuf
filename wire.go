@@ -2,13 +2,13 @@ package protobuf
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"reflect"
 	"slices"
-	"strings"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -93,34 +93,6 @@ func (m *message) consume(b []byte, v reflect.Value, depth int, only *field) (bo
 	return present, nil
 }
 
-func (m *message) writeSchema(b *strings.Builder, seen map[*message]struct{}) {
-	if _, ok := seen[m]; ok {
-		return
-	}
-	seen[m] = struct{}{}
-	fmt.Fprintf(b, "\nmessage %s {\n", m.typ.Name())
-	for _, f := range m.fields {
-		b.WriteString("  ")
-		switch {
-		case f.repeated:
-			b.WriteString("repeated ")
-		case f.optional:
-			b.WriteString("optional ")
-		}
-		typ := f.kind.String()
-		if f.message != nil {
-			typ = "." + f.message.typ.Name()
-		}
-		fmt.Fprintf(b, "%s %s = %d;\n", typ, f.name, f.number)
-	}
-	b.WriteString("}\n")
-	for _, f := range m.fields {
-		if f.message != nil {
-			f.message.writeSchema(b, seen)
-		}
-	}
-}
-
 type field struct {
 	name     string
 	number   protowire.Number
@@ -129,6 +101,7 @@ type field struct {
 	message  *message
 	optional bool
 	repeated bool
+	custom   bool
 }
 
 func (f *field) append(b []byte, v reflect.Value, depth int) ([]byte, error) {
@@ -168,7 +141,7 @@ func (f *field) append(b []byte, v reflect.Value, depth int) ([]byte, error) {
 			return b, nil
 		}
 		v = v.Elem()
-	} else if f.kind != protoreflect.MessageKind && isDefault(v) {
+	} else if f.kind != protoreflect.MessageKind && f.isDefault(v) {
 		return b, nil
 	}
 	b = protowire.AppendTag(b, f.number, wire)
@@ -178,6 +151,17 @@ func (f *field) append(b []byte, v reflect.Value, depth int) ([]byte, error) {
 func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error) {
 	switch f.kind {
 	case protoreflect.StringKind:
+		if f.custom {
+			m, _ := reflect.TypeAssert[encoding.TextMarshaler](v)
+			text, err := m.MarshalText()
+			if err != nil {
+				return b, err
+			}
+			if !utf8.Valid(text) {
+				return b, errors.New("invalid UTF-8")
+			}
+			return protowire.AppendBytes(b, text), nil
+		}
 		s := v.String()
 		if !utf8.ValidString(s) {
 			return b, errors.New("invalid UTF-8")
@@ -198,6 +182,10 @@ func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error
 }
 
 func (f *field) appendNumeric(b []byte, v reflect.Value) []byte {
+	if f.custom {
+		m, _ := reflect.TypeAssert[Int64Marshaler](v)
+		v = reflect.ValueOf(m.MarshalProtoInt64())
+	}
 	switch f.kind {
 	case protoreflect.BoolKind:
 		return protowire.AppendVarint(b, protowire.EncodeBool(v.Bool()))
@@ -216,12 +204,12 @@ func (f *field) appendNumeric(b []byte, v reflect.Value) []byte {
 	}
 }
 
-func isDefault(v reflect.Value) bool {
-	switch v.Kind() {
-	case reflect.Float32, reflect.Float64:
+func (f *field) isDefault(v reflect.Value) bool {
+	switch f.kind {
+	case protoreflect.FloatKind, protoreflect.DoubleKind:
 		x := v.Float()
 		return x == 0 && !math.Signbit(x)
-	case reflect.Slice:
+	case protoreflect.BytesKind:
 		return v.Len() == 0
 	default:
 		return v.IsZero()
@@ -300,6 +288,10 @@ func (f *field) consumeValue(b []byte, v reflect.Value, depth int) (int, error) 
 			if !utf8.Valid(x) {
 				return 0, errors.New("invalid UTF-8")
 			}
+			if f.custom {
+				u, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v.Addr())
+				return n, u.UnmarshalText(x)
+			}
 			v.SetString(string(x))
 		case protoreflect.BytesKind:
 			v.SetBytes(bytes.Clone(x))
@@ -341,6 +333,10 @@ func (f *field) setVarint(v reflect.Value, x uint64) error {
 		i = protowire.DecodeZigZag(x)
 	default: // Int64Kind uses the full wire width.
 		i = int64(x) //nolint:gosec // Interpret the wire bits as a two's-complement int64.
+	}
+	if f.custom {
+		u, _ := reflect.TypeAssert[Int64Unmarshaler](v.Addr())
+		return u.UnmarshalProtoInt64(i)
 	}
 	if v.OverflowInt(i) {
 		return fmt.Errorf("value %d overflows %v", i, v.Type())
