@@ -12,7 +12,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Writer compresses and writes one page at a time. Use NewWriter to construct
+// Writer compresses and writes one page at a time. Use [NewWriter] to construct
 // it and call its methods serially.
 type Writer struct {
 	dst   io.Writer
@@ -67,7 +67,7 @@ func (w *Writer) Close() error {
 	return err
 }
 
-// Reader reads and decompresses one page at a time. Use NewReader to
+// Reader reads and decompresses one page at a time. Use [NewReader] to
 // construct it and call its methods serially.
 type Reader struct {
 	src   io.Reader
@@ -95,7 +95,8 @@ func NewReader(src io.Reader) (*Reader, error) {
 }
 
 // ReadPage returns the next decompressed page. Its read-only bytes are valid
-// until the next ReadPage call or Close. A clean end of stream returns io.EOF.
+// until the next call to [Reader.ReadPage] or [Reader.Close]. A clean end of
+// stream returns [io.EOF].
 // ReadPage reads only the current page. A decompression or decoded-size error
 // leaves the source at the next page. After an earlier failure, resume at a
 // known page boundary.
@@ -141,7 +142,7 @@ func (r *Reader) ReadPage() ([]byte, error) {
 
 // Iter returns a single-use iterator over the remaining decompressed pages.
 // Restarting the iterator resumes at the reader's current position. It
-// shares the borrowed byte lifetime of ReadPage. A clean EOF ends iteration.
+// shares the borrowed byte lifetime of [Reader.ReadPage]. A clean EOF ends iteration.
 // Any other error is yielded with a nil page and ends iteration.
 func (r *Reader) Iter() iter.Seq2[[]byte, error] {
 	return func(yield func([]byte, error) bool) {

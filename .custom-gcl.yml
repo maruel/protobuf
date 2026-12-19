@@ -1,6 +1,9 @@
-version: v2.15.0
+# Build the golangci-lint binary with the shared project linters.
+version: v2.16.0
 plugins:
   - module: github.com/maruel/commentcheck
-    version: v0.1.0
+    version: v0.1.6
+  - module: github.com/maruel/idiomcheck
+    version: v0.1.4
   - module: github.com/maruel/methodfilecheck
-    version: v0.1.1
+    version: v0.1.4

@@ -1,6 +1,9 @@
+# Static analysis and formatting rules for the Go code.
 version: "2"
+run:
+  allow-parallel-runners: true
+  tests: true
 linters:
-  default: standard
   enable:
     - asasalint
     - asciicheck
@@ -32,6 +35,7 @@ linters:
     - gosec
     - gosmopolitan
     - grouper
+    - idiomcheck
     - iface
     - importas
     - inamedparam
@@ -70,10 +74,16 @@ linters:
     custom:
       commentcheck:
         type: module
-        description: Check exported declaration comments and detect detached docs.
+        description: Exported declarations need doc comments starting with their name; doc comments must attach to their declaration.
+        settings: {}
+      idiomcheck:
+        type: module
+        description: Owner Go idioms for test helpers, sets, test defers and sleeps, method tests, typed constants, test logs and t.Fatal off the test goroutine.
+        settings: {}
       methodfilecheck:
         type: module
-        description: Keep methods together with their receiver type.
+        description: Methods must be declared in the same file as their receiver type, in one contiguous block.
+        settings: {}
     exhaustive:
       default-signifies-exhaustive: true
     funcorder:
@@ -81,16 +91,15 @@ linters:
     gocritic:
       enabled-tags:
         - diagnostic
-        - performance
         - style
-      disabled-checks:
-        - commentedOutCode
+        - performance
     nolintlint:
       require-explanation: true
       require-specific: true
     revive:
       rules:
         - name: exported
+          disabled: false
 formatters:
   enable:
     - gofmt

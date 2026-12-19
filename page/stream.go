@@ -7,7 +7,7 @@ import (
 )
 
 // StreamWriter buffers a byte stream into independently compressed pages.
-// Use NewStreamWriter to construct it and call its methods serially.
+// Use [NewStreamWriter] to construct it and call its methods serially.
 type StreamWriter struct {
 	w      *Writer
 	raw    []byte
@@ -32,7 +32,7 @@ func NewStreamWriter(dst io.Writer, pageSize int) (*StreamWriter, error) {
 }
 
 // Write accepts bytes into pages of the configured size and returns the number
-// of bytes accepted. A write failure is terminal through Close.
+// of bytes accepted. A write failure is terminal through [StreamWriter.Close].
 func (w *StreamWriter) Write(p []byte) (int, error) {
 	if w.w == nil {
 		return 0, io.ErrClosedPipe
@@ -83,7 +83,7 @@ func (w *StreamWriter) Close() error {
 }
 
 // StreamReader joins decompressed pages into a byte stream. Use
-// NewStreamReader to construct it and call its methods serially.
+// [NewStreamReader] to construct it and call its methods serially.
 type StreamReader struct {
 	r       *Reader
 	pending []byte
@@ -99,7 +99,7 @@ func NewStreamReader(src io.Reader) (*StreamReader, error) {
 }
 
 // Read reads bytes from the decompressed stream. A clean end of stream
-// returns io.EOF. After an error, resume at a known page boundary.
+// returns [io.EOF]. After an error, resume at a known page boundary.
 func (r *StreamReader) Read(p []byte) (int, error) {
 	if r.r == nil {
 		return 0, io.ErrClosedPipe

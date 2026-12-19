@@ -68,7 +68,7 @@ func (w *Writer) Write[T any](v *T) error {
 
 // WriteRawFrom copies size bytes of an already encoded message from src
 // as one record. It uses bounded working memory and leaves any trailing bytes
-// in src unread. If src ends early, it returns io.ErrUnexpectedEOF. A read or
+// in src unread. If src ends early, it returns [io.ErrUnexpectedEOF]. A read or
 // write error can leave a partial record in the destination.
 func (w *Writer) WriteRawFrom(src io.Reader, size int64) error {
 	if src == nil {
@@ -88,7 +88,7 @@ func (w *Writer) WriteRawFrom(src io.Reader, size int64) error {
 	return err
 }
 
-// DecodeError reports a failure to decode a record read by Reader.Read.
+// DecodeError reports a failure to decode a record read by [Reader.Read].
 type DecodeError struct {
 	// Raw is the encoded record. The caller owns these bytes.
 	Raw RawMessage
@@ -112,7 +112,7 @@ func (e *DecodeError) Unwrap() error {
 // Errors apply to the current call. After a framing or I/O error, continue
 // reading from the same position only if you know the call stopped at a record
 // boundary. To resume after repositioning the source at a record boundary,
-// reset or replace Src to discard any buffered bytes.
+// reset or replace [Reader.Src] to discard any buffered bytes.
 type Reader struct {
 	// Src is the buffered source of records. Set it to an initialized reader
 	// before use. Reset or replace it only between calls.
@@ -138,8 +138,8 @@ func NewReader(r io.Reader) *Reader {
 
 // Read replaces dst with the next decoded record and passes through errors
 // from the record source. An error leaves dst unchanged. If decoding fails,
-// Read returns a *DecodeError and advances to the following record. Decoded
-// values and the bytes in a DecodeError remain valid after subsequent reads.
+// Read returns a [*DecodeError] and advances to the following record. Decoded
+// values and the bytes in a [DecodeError] remain valid after subsequent reads.
 func (r *Reader) Read[T any](dst *T) error {
 	if dst == nil {
 		return errors.New("protobuf: nil record destination")
@@ -166,10 +166,10 @@ func (r *Reader) Read[T any](dst *T) error {
 }
 
 // ReadRaw buffers the next record in full and returns its encoded bytes.
-// Use ReadRawTo to copy a record with bounded working memory.
+// Use [Reader.ReadRawTo] to copy a record with bounded working memory.
 //
-// The read-only bytes are valid until the next read, until Src is reset or
-// replaced, or until the source closes. A clean end of stream returns io.EOF.
+// The read-only bytes are valid until the next read, until [Reader.Src] is reset or
+// replaced, or until the source closes. A clean end of stream returns [io.EOF].
 func (r *Reader) ReadRaw() (RawMessage, error) {
 	n, err := r.readSize()
 	if err != nil {
@@ -191,8 +191,8 @@ func (r *Reader) ReadRaw() (RawMessage, error) {
 }
 
 // ReadRawTo copies the next encoded record to dst and returns the number of
-// message bytes written. It uses bounded working memory. Pass io.Discard to
-// skip a record. A clean end of stream returns io.EOF.
+// message bytes written. It uses bounded working memory. Pass [io.Discard] to
+// skip a record. A clean end of stream returns [io.EOF].
 func (r *Reader) ReadRawTo(dst io.Writer) (int64, error) {
 	if dst == nil {
 		return 0, errors.New("protobuf: nil record destination")
@@ -212,7 +212,7 @@ func (r *Reader) ReadRawTo(dst io.Writer) (int64, error) {
 // values of T, which must be a named struct. The values remain valid after
 // subsequent reads. Restarting the iterator resumes at the reader's current
 // position. It stops at a clean EOF. On any other error, it yields the zero
-// value of T and the error from Read, then stops.
+// value of T and the error from [Reader.Read], then stops.
 func (r *Reader) Iter[T any]() iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var v T
@@ -234,7 +234,7 @@ func (r *Reader) Iter[T any]() iter.Seq2[T, error] {
 // IterRaw returns a single-use iterator over the remaining encoded records.
 // Restarting the iterator resumes at the reader's current position. Each
 // record is buffered in full and its bytes have the same lifetime as a result
-// of ReadRaw. It stops at a clean EOF. On any other error, it yields a nil
+// of [Reader.ReadRaw]. It stops at a clean EOF. On any other error, it yields a nil
 // message and the error, then stops.
 func (r *Reader) IterRaw() iter.Seq2[RawMessage, error] {
 	return func(yield func(RawMessage, error) bool) {
