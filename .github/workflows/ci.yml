@@ -1,16 +1,10 @@
+# Run Go checks on 64-bit and 32-bit targets.
 name: CI
-
-on:
-  pull_request:
-  push:
-    branches: ["**"]
-
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
-
 jobs:
-  go:
-    name: Go checks
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -20,3 +14,18 @@ jobs:
       - run: make verify
       - run: make test
       - run: GOARCH=386 go test ./...
+
+  codeql:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: go
+      - uses: github/codeql-action/autobuild@v4
+      - uses: github/codeql-action/analyze@v4
