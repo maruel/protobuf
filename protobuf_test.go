@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"reflect"
@@ -99,6 +100,40 @@ type wireDetail struct {
 type recursiveEvent struct {
 	Next *recursiveEvent `protobuf:"1"`
 }
+
+// Match the CAIC system statistics wire shape without importing a consumer.
+// Model a full five-minute active window on an eight-CPU host.
+type statsWindow struct {
+	Samples []statsSample `protobuf:"1"`
+	Error   string        `protobuf:"2"`
+}
+
+type statsSample struct {
+	Time      testMillis `protobuf:"1,int64"`
+	CPUs      []statsCPU `protobuf:"2"`
+	MemUsed   uint64     `protobuf:"3"`
+	MemTotal  uint64     `protobuf:"4"`
+	MemPerc   float64    `protobuf:"5"`
+	NetRx     uint64     `protobuf:"6"`
+	NetTx     uint64     `protobuf:"7"`
+	DiskUsed  uint64     `protobuf:"8"`
+	DiskTotal uint64     `protobuf:"9"`
+}
+
+type statsCPU struct {
+	ID        string  `protobuf:"1"`
+	UsagePerc float64 `protobuf:"2"`
+}
+
+// Repeated and unique four-byte IDs provide baselines for string caching.
+// Omitting IDs measures their cost while keeping the same nested messages.
+type statsIDs string
+
+const (
+	repeatedIDs statsIDs = "full"
+	uniqueIDs   statsIDs = "uniqueIDs"
+	withoutIDs  statsIDs = "withoutIDs"
+)
 
 func TestAppend(t *testing.T) {
 	t.Parallel()
@@ -755,47 +790,88 @@ func TestRawMessage(t *testing.T) {
 }
 
 func BenchmarkAppend(b *testing.B) {
-	v := benchmarkWireEvent()
-	buf, err := Append(nil, &v)
-	if err != nil {
-		b.Fatal(err)
-	}
-	n := int64(len(buf))
-	b.Run("fresh", func(b *testing.B) {
-		b.SetBytes(n)
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, err := Append(nil, &v); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("reuse", func(b *testing.B) {
-		b.SetBytes(n)
-		b.ReportAllocs()
-		for b.Loop() {
-			buf, err = Append(buf[:0], &v)
+	for _, tc := range []struct {
+		name string
+		v    any
+	}{
+		{"event", new(benchmarkWireEvent())},
+		{"stats", new(benchmarkStats(repeatedIDs))},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			buf, err := Append(nil, tc.v)
 			if err != nil {
 				b.Fatal(err)
 			}
-		}
-	})
+			n := int64(len(buf))
+			b.Run("fresh", func(b *testing.B) {
+				b.SetBytes(n)
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := Append(nil, tc.v); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			// Isolate growth from the cost of obtaining one owned output buffer.
+			b.Run("presized", func(b *testing.B) {
+				b.SetBytes(n)
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := Append(make([]byte, 0, n), tc.v); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("reuse", func(b *testing.B) {
+				b.SetBytes(n)
+				b.ReportAllocs()
+				for b.Loop() {
+					buf, err = Append(buf[:0], tc.v)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
 }
 
 func BenchmarkUnmarshal(b *testing.B) {
-	v := benchmarkWireEvent()
-	data, err := Append(nil, &v)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.SetBytes(int64(len(data)))
-	b.ReportAllocs()
-	var dst wireEvent
-	for b.Loop() {
-		if err := Unmarshal(data, &dst); err != nil {
+	b.Run("event", func(b *testing.B) {
+		v := benchmarkWireEvent()
+		buf, err := Append(nil, &v)
+		if err != nil {
 			b.Fatal(err)
 		}
-	}
+		b.SetBytes(int64(len(buf)))
+		b.ReportAllocs()
+		var dst wireEvent
+		for b.Loop() {
+			if err := Unmarshal(buf, &dst); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("stats", func(b *testing.B) {
+		for _, ids := range []statsIDs{repeatedIDs, uniqueIDs, withoutIDs} {
+			b.Run(string(ids), func(b *testing.B) {
+				v := benchmarkStats(ids)
+				buf, err := Append(nil, &v)
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.SetBytes(int64(len(buf)))
+				b.ReportAllocs()
+				for b.Loop() {
+					// Match callers that decode each response into a new destination.
+					var dst statsWindow
+					if err := Unmarshal(buf, &dst); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	})
 }
 
 func BenchmarkRawMessage(b *testing.B) {
@@ -832,6 +908,35 @@ func BenchmarkRawMessage(b *testing.B) {
 			}
 		}
 	})
+}
+
+func benchmarkStats(m statsIDs) statsWindow {
+	v := statsWindow{Samples: make([]statsSample, 60)}
+	for i := range v.Samples {
+		s := &v.Samples[i]
+		s.Time.ms = 1780000000000 + int64(i)*5000
+		s.MemUsed = 10<<30 + uint64(i)*4096
+		s.MemTotal = 32 << 30
+		s.MemPerc = 31.25 + float64(i)/1000
+		s.NetRx = 1<<32 + uint64(i)*11773
+		s.NetTx = 1<<30 + uint64(i)*711
+		s.DiskUsed = 240<<30 + uint64(i)*4096
+		s.DiskTotal = 512 << 30
+		s.CPUs = make([]statsCPU, 8)
+		for j := range s.CPUs {
+			c := &s.CPUs[j]
+			c.UsagePerc = float64((i+1)*(j+3)%97) / 0.97
+			switch m {
+			case repeatedIDs:
+				c.ID = fmt.Sprintf("cpu%d", j)
+			case uniqueIDs:
+				c.ID = fmt.Sprintf("%03d%d", i, j)
+			case withoutIDs:
+				// Leave ID empty so the encoder omits it.
+			}
+		}
+	}
+	return v
 }
 
 func benchmarkWireEvent() wireEvent {
