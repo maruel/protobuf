@@ -9,3 +9,5 @@
 - Set `Reader.MaxRecordSize` to reject oversized frames after reading the
   length prefix. The default limit remains 2 GiB minus one byte. After a
   size error, stop reading or reposition at a known record boundary.
+- Encoding custom `int64` fields and decoding repeated fields allocate less.
+  Upgrade by updating the module version.

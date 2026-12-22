@@ -9,6 +9,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -42,17 +43,36 @@ func (m *message) append(dst []byte, v reflect.Value, depth int) ([]byte, error)
 
 func (m *message) unmarshal(data []byte, dst reflect.Value) error {
 	v := reflect.New(m.typ).Elem()
-	if _, err := m.consume(data, v, 0, nil); err != nil {
+	var d decoder
+	if _, err := d.consume(m, data, v, nil); err != nil {
 		return err
 	}
 	dst.Set(v)
 	return nil
 }
 
+func (m *message) fieldForNumber(num protowire.Number) *field {
+	// Fields are sorted by number. Try the dense layout before the map.
+	i := int(num) - 1
+	if i >= 0 && i < len(m.fields) && m.fields[i].number == num {
+		return &m.fields[i]
+	}
+	if i, ok := m.byNumber[num]; ok {
+		return &m.fields[i]
+	}
+	return nil
+}
+
+type decoder struct {
+	strings     strings.Builder
+	depth       uint8
+	shortFields uint8
+}
+
 // consume decodes into a struct. When only is set, v holds a single field
 // and the result reports whether the selected tag appeared.
-func (m *message) consume(b []byte, v reflect.Value, depth int, only *field) (bool, error) {
-	if depth > maxMessageDepth {
+func (d *decoder) consume(m *message, b []byte, v reflect.Value, only *field) (bool, error) {
+	if d.depth > maxMessageDepth {
 		return false, fmt.Errorf("protobuf: message nesting exceeds %d", maxMessageDepth)
 	}
 	var present bool
@@ -68,8 +88,7 @@ func (m *message) consume(b []byte, v reflect.Value, depth int, only *field) (bo
 		var f *field
 		dst := v
 		if only == nil {
-			if i, ok := m.byNumber[num]; ok {
-				f = &m.fields[i]
+			if f = m.fieldForNumber(num); f != nil {
 				dst = v.Field(f.index)
 			}
 		} else if num == only.number {
@@ -83,7 +102,7 @@ func (m *message) consume(b []byte, v reflect.Value, depth int, only *field) (bo
 			b = b[n:]
 			continue
 		}
-		n, err := f.consume(b, typ, dst, depth)
+		n, err := d.consumeField(f, b, typ, dst)
 		if err != nil {
 			return false, fmt.Errorf("protobuf: %v.%s: %w", m.typ, f.name, err)
 		}
@@ -91,6 +110,130 @@ func (m *message) consume(b []byte, v reflect.Value, depth int, only *field) (bo
 		b = b[n:]
 	}
 	return present, nil
+}
+
+func (d *decoder) consumeField(f *field, b []byte, actual protowire.Type, v reflect.Value) (int, error) {
+	wire := f.wireType()
+	if f.repeated && actual == protowire.BytesType && wire != protowire.BytesType {
+		packed, n := protowire.ConsumeBytes(b)
+		if n < 0 {
+			return 0, protowire.ParseError(n)
+		}
+		for len(packed) != 0 {
+			n, err := d.consumeValue(f, packed, appendElement(v))
+			if err != nil {
+				return 0, err
+			}
+			packed = packed[n:]
+		}
+		return n, nil
+	}
+	if actual != wire {
+		return 0, fmt.Errorf("wire type %d, expected %d", actual, wire)
+	}
+	if f.repeated {
+		if wire == protowire.BytesType {
+			return d.consumeRepeatedBytes(f, b, v)
+		}
+		v = appendElement(v)
+	}
+	return d.consumeValue(f, b, v)
+}
+
+func (d *decoder) consumeRepeatedBytes(f *field, b []byte, v reflect.Value) (int, error) {
+	if v.Cap() == 0 {
+		f.reserveRepeatedBytes(b, v)
+	}
+	i := 0
+	for {
+		n, err := d.consumeValue(f, b[i:], appendElement(v))
+		if err != nil {
+			return 0, err
+		}
+		i += n
+		num, wire, tag := protowire.ConsumeTag(b[i:])
+		if tag < 0 || num != f.number || wire != protowire.BytesType {
+			return i, nil
+		}
+		i += tag
+	}
+}
+
+func (d *decoder) consumeValue(f *field, b []byte, v reflect.Value) (int, error) {
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		v = v.Elem()
+	}
+	switch f.kind {
+	case protoreflect.FloatKind:
+		x, n := protowire.ConsumeFixed32(b)
+		if n < 0 {
+			return 0, protowire.ParseError(n)
+		}
+		v.SetFloat(float64(math.Float32frombits(x)))
+		return n, nil
+	case protoreflect.DoubleKind:
+		x, n := protowire.ConsumeFixed64(b)
+		if n < 0 {
+			return 0, protowire.ParseError(n)
+		}
+		v.SetFloat(math.Float64frombits(x))
+		return n, nil
+	case protoreflect.StringKind, protoreflect.BytesKind, protoreflect.MessageKind:
+		x, n := protowire.ConsumeBytes(b)
+		if n < 0 {
+			return 0, protowire.ParseError(n)
+		}
+		switch f.kind {
+		case protoreflect.StringKind:
+			if !utf8.Valid(x) {
+				return 0, errors.New("invalid UTF-8")
+			}
+			if f.custom {
+				u, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v.Addr())
+				return n, u.UnmarshalText(x)
+			}
+			v.SetString(d.ownedString(x))
+		case protoreflect.BytesKind:
+			v.SetBytes(bytes.Clone(x))
+		default: // MessageKind is the remaining length-delimited kind.
+			d.depth++
+			_, err := d.consume(f.message, x, v, nil)
+			d.depth--
+			if err != nil {
+				return 0, err
+			}
+		}
+		return n, nil
+	default:
+		x, n := protowire.ConsumeVarint(b)
+		if n < 0 {
+			return 0, protowire.ParseError(n)
+		}
+		return n, f.setVarint(v, x)
+	}
+}
+
+func (d *decoder) ownedString(b []byte) string {
+	if len(b) < 2 || len(b) > 16 {
+		return string(b)
+	}
+	// Keep the usual allocation cost for messages with few short strings.
+	if d.shortFields < 8 {
+		d.shortFields++
+		return string(b)
+	}
+	// Append into an owned chunk. A string can retain only its own chunk,
+	// even when the caller keeps it after releasing the rest of the message.
+	if d.strings.Cap()-d.strings.Len() < len(b) {
+		d.strings.Reset()
+		d.strings.Grow(512)
+	}
+	i := d.strings.Len()
+	_, _ = d.strings.Write(b)
+	return d.strings.String()[i:]
 }
 
 type field struct {
@@ -183,8 +326,17 @@ func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error
 
 func (f *field) appendNumeric(b []byte, v reflect.Value) []byte {
 	if f.custom {
+		if v.CanAddr() {
+			// The pointer method set includes the value method. Using the
+			// address avoids boxing a copy of the field in an interface.
+			v = v.Addr()
+		}
 		m, _ := reflect.TypeAssert[Int64Marshaler](v)
-		v = reflect.ValueOf(m.MarshalProtoInt64())
+		i := m.MarshalProtoInt64()
+		if f.kind == protoreflect.Sint64Kind {
+			return protowire.AppendVarint(b, protowire.EncodeZigZag(i))
+		}
+		return protowire.AppendVarint(b, uint64(i)) //nolint:gosec // Protobuf signed varints encode the two's-complement bits.
 	}
 	switch f.kind {
 	case protoreflect.BoolKind:
@@ -224,90 +376,36 @@ func finishBytes(b []byte, start int) []byte {
 	return slices.Insert(b, start+1, prefix[1:]...)
 }
 
-func (f *field) consume(b []byte, actual protowire.Type, v reflect.Value, depth int) (int, error) {
-	wire := f.wireType()
-	if f.repeated && actual == protowire.BytesType && wire != protowire.BytesType {
-		packed, n := protowire.ConsumeBytes(b)
+func (f *field) reserveRepeatedBytes(b []byte, v reflect.Value) {
+	// Count a bounded run using only framing. Decode still visits the
+	// values in wire order and reports any error at the original field.
+	const maxFields, maxBytes = 64, 8 << 10
+	limit := min(maxFields, maxBytes/max(v.Type().Elem().Size(), 1))
+	count := 0
+	for range limit {
+		_, n := protowire.ConsumeBytes(b)
 		if n < 0 {
-			return 0, protowire.ParseError(n)
+			break
 		}
-		for len(packed) != 0 {
-			n, err := f.consumeValue(packed, appendElement(v), depth)
-			if err != nil {
-				return 0, err
-			}
-			packed = packed[n:]
+		count++
+		num, wire, tag := protowire.ConsumeTag(b[n:])
+		if tag < 0 || num != f.number || wire != protowire.BytesType {
+			break
 		}
-		return n, nil
+		b = b[n+tag:]
 	}
-	if actual != wire {
-		return 0, fmt.Errorf("wire type %d, expected %d", actual, wire)
+	if count > 1 {
+		v.Grow(count)
 	}
-	if f.repeated {
-		v = appendElement(v)
-	}
-	return f.consumeValue(b, v, depth)
 }
 
 func appendElement(v reflect.Value) reflect.Value {
 	i := v.Len()
-	v.Grow(1)
+	if i == v.Cap() {
+		v.Grow(1)
+	}
 	v.SetLen(i + 1)
 	return v.Index(i)
-}
-
-func (f *field) consumeValue(b []byte, v reflect.Value, depth int) (int, error) {
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			v.Set(reflect.New(v.Type().Elem()))
-		}
-		v = v.Elem()
-	}
-	switch f.kind {
-	case protoreflect.FloatKind:
-		x, n := protowire.ConsumeFixed32(b)
-		if n < 0 {
-			return 0, protowire.ParseError(n)
-		}
-		v.SetFloat(float64(math.Float32frombits(x)))
-		return n, nil
-	case protoreflect.DoubleKind:
-		x, n := protowire.ConsumeFixed64(b)
-		if n < 0 {
-			return 0, protowire.ParseError(n)
-		}
-		v.SetFloat(math.Float64frombits(x))
-		return n, nil
-	case protoreflect.StringKind, protoreflect.BytesKind, protoreflect.MessageKind:
-		x, n := protowire.ConsumeBytes(b)
-		if n < 0 {
-			return 0, protowire.ParseError(n)
-		}
-		switch f.kind {
-		case protoreflect.StringKind:
-			if !utf8.Valid(x) {
-				return 0, errors.New("invalid UTF-8")
-			}
-			if f.custom {
-				u, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v.Addr())
-				return n, u.UnmarshalText(x)
-			}
-			v.SetString(string(x))
-		case protoreflect.BytesKind:
-			v.SetBytes(bytes.Clone(x))
-		default: // MessageKind is the remaining length-delimited kind.
-			if _, err := f.message.consume(x, v, depth+1, nil); err != nil {
-				return 0, err
-			}
-		}
-		return n, nil
-	default:
-		x, n := protowire.ConsumeVarint(b)
-		if n < 0 {
-			return 0, protowire.ParseError(n)
-		}
-		return n, f.setVarint(v, x)
-	}
 }
 
 func (f *field) setVarint(v reflect.Value, x uint64) error {

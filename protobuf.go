@@ -146,14 +146,14 @@ func (m RawMessage) DecodeField[T any](number int, dst *T) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	i, ok := msg.byNumber[protowire.Number(number)]
-	if !ok {
+	f := msg.fieldForNumber(protowire.Number(number))
+	if f == nil {
 		return false, fmt.Errorf("protobuf: %v has no field %d", msg.typ, number)
 	}
-	f := &msg.fields[i]
 	v := reflect.ValueOf(dst).Elem().Field(f.index)
 	value := reflect.New(v.Type()).Elem()
-	present, err := msg.consume(m, value, 0, f)
+	var d decoder
+	present, err := d.consume(msg, m, value, f)
 	if err != nil || !present {
 		return false, err
 	}

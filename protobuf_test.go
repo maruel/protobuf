@@ -404,7 +404,7 @@ func TestUnmarshal(t *testing.T) {
 				err  string
 			}{
 				{name: "packed for singular scalar", wire: []byte{0x0a, 1, 1}, err: "Code: wire type 2, expected 0"},
-				{name: "varint for repeated message", wire: []byte{0x18, 1}, err: "Details: wire type 0, expected 2"},
+				{name: "varint after valid repeated message", wire: []byte{0x1a, 2, 0x08, 5, 0x18, 1}, err: "Details: wire type 0, expected 2"},
 			}
 			for _, c := range cases {
 				t.Run(c.name, func(t *testing.T) {
@@ -742,6 +742,28 @@ func TestRawMessage(t *testing.T) {
 				clear(m)
 				if err != nil || !present || !bytes.Equal(got.Data, []byte{1, 2, 3}) {
 					t.Fatalf("DecodeField = %x, %v, %v", got.Data, present, err)
+				}
+			})
+			t.Run("repeated strings survive wire buffer reuse", func(t *testing.T) {
+				t.Parallel()
+				type labels struct {
+					Names   []string `protobuf:"1"`
+					Version uint32   `protobuf:"2"`
+				}
+				want := make([]string, 144)
+				var m RawMessage
+				for i := range want {
+					if i == len(want)/2 {
+						m = append(m, 0x10, 99) // An unrelated field splits the run.
+					}
+					want[i] = fmt.Sprintf("label%03d", i)
+					m = protowire.AppendString(append(m, 0x0a), want[i])
+				}
+				got := labels{Names: []string{"old"}, Version: 5}
+				present, err := m.DecodeField(1, &got)
+				clear(m)
+				if err != nil || !present || !reflect.DeepEqual(got, labels{Names: want, Version: 5}) {
+					t.Fatalf("DecodeField = %#v, %v, %v", got, present, err)
 				}
 			})
 		})
