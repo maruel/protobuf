@@ -1,5 +1,9 @@
 # Pending protobuf release notes
 
+- To retain unrecognized fields when reading and rewriting a message, add
+  an exported `protobuf.UnknownFields` field tagged `protobuf:",unknown"` to
+  each relevant struct. Decoding still discards them by default. Use
+  `RawMessage.Unknown[T]()` to inspect unknown fields without decoding.
 - Use `Describe` with reflected Go types to inspect the messages and fields
   of several roots and export a single proto3 file. Shared messages appear
   once. Use `Description.Schema` with `SchemaOptions` to set the protobuf

@@ -4,7 +4,8 @@
 // The name defaults to the Go field name and can be set with
 // protobuf:"1,name=event_id". The zigzag option uses sint32 or sint64 for
 // signed integers. Untagged fields and fields tagged protobuf:"-" are omitted.
-// A message struct with Go fields must declare at least one protobuf field.
+// A message struct with Go fields must declare at least one protobuf field
+// or an [UnknownFields] field tagged protobuf:",unknown".
 //
 // Supported values include booleans, integers, floats, UTF-8 strings, byte
 // slices, named structs, and slices of those types. Signed and unsigned Go
@@ -68,6 +69,8 @@ type Int64Unmarshaler interface {
 // message can be a named struct or a non-nil pointer to one. Keep the appended
 // region disjoint from the message's byte fields. To reuse the output buffer
 // after consuming the result, pass it back as dst[:0] on the next call.
+// Append writes retained [UnknownFields] after the declared fields. It rejects
+// malformed unknown fields and numbers declared by the containing message.
 func Append(dst []byte, v any) ([]byte, error) {
 	rv := reflect.Indirect(reflect.ValueOf(v))
 	if !rv.IsValid() {
@@ -83,9 +86,9 @@ func Append(dst []byte, v any) ([]byte, error) {
 // Unmarshal decodes a proto3 message into a non-nil pointer to a named struct.
 // On success it replaces the destination, zeroing untagged fields and fields
 // absent from the message. The decoded strings and bytes are independent of
-// data. It discards unknown fields and rejects mismatched wire types for known
-// fields and decoded integers outside the Go field's range. On error it
-// leaves the destination unchanged.
+// data. Unknown fields are discarded unless the message declares [UnknownFields].
+// Unmarshal rejects mismatched wire types for known fields and decoded integers
+// outside the Go field's range. On error it leaves the destination unchanged.
 func Unmarshal(data []byte, dst any) error {
 	rv := reflect.ValueOf(dst)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
@@ -118,6 +121,19 @@ type Field struct {
 	// Value is the read-only wire encoding after the tag. It includes the
 	// length prefix for a length-delimited field and the end tag for a group.
 	Value []byte
+}
+
+// UnknownFields holds complete encoded fields, including tags, in wire order.
+// To preserve unknown fields across a decode and re-encode, declare one
+// exported field of this type tagged protobuf:",unknown" in each message
+// that should retain them. This field does not appear in the generated schema.
+// Clear it before forwarding if unknown data must not cross a trust boundary.
+type UnknownFields []byte
+
+// Iter visits the retained fields in wire order. Values borrow u's bytes
+// as in [RawMessage.Iter].
+func (u UnknownFields) Iter() iter.Seq2[Field, error] {
+	return RawMessage(u).Iter()
 }
 
 // RawMessage holds the encoded bytes of one protobuf message.
@@ -193,6 +209,27 @@ func (m RawMessage) Iter() iter.Seq2[Field, error] {
 	}
 }
 
+// Unknown visits top-level fields whose numbers are absent from the named
+// struct T. It checks wire framing without decoding field values or descending
+// into submessages. Values borrow m's bytes as in [RawMessage.Iter].
+// An invalid schema or framing error yields a zero Field and the error, then stops.
+func (m RawMessage) Unknown[T any]() iter.Seq2[Field, error] {
+	return func(yield func(Field, error) bool) {
+		msg, err := messageFor(reflect.TypeFor[T]())
+		if err != nil {
+			yield(Field{}, err)
+			return
+		}
+		for f, err := range m.Iter() {
+			if err != nil || msg.fieldForNumber(f.Number) == nil {
+				if !yield(f, err) {
+					return
+				}
+			}
+		}
+	}
+}
+
 var messageCache sync.Map // map[reflect.Type]*message
 
 func messageFor(t reflect.Type) (*message, error) {
@@ -218,13 +255,23 @@ func buildMessage(t reflect.Type, seen map[string]*message) (*message, error) {
 		}
 		return m, nil
 	}
-	m := &message{typ: t}
+	m := &message{typ: t, unknownIndex: -1}
 	seen[name] = m
 	names := make(map[string]struct{})
 	for i := range t.NumField() {
 		sf := t.Field(i)
 		tag, ok := sf.Tag.Lookup("protobuf")
 		if !ok || tag == "-" {
+			continue
+		}
+		if tag == ",unknown" {
+			if !sf.IsExported() || sf.Type != reflect.TypeFor[UnknownFields]() {
+				return nil, fmt.Errorf("protobuf: %v.%s: unknown field storage must be an exported UnknownFields field", t, sf.Name)
+			}
+			if m.unknownIndex >= 0 {
+				return nil, fmt.Errorf("protobuf: %v has multiple unknown field containers", t)
+			}
+			m.unknownIndex = i
 			continue
 		}
 		f, err := buildField(&sf, i, tag, seen)
@@ -239,7 +286,7 @@ func buildMessage(t reflect.Type, seen map[string]*message) (*message, error) {
 		names[key] = struct{}{}
 		m.fields = append(m.fields, f)
 	}
-	if len(m.fields) == 0 && t.NumField() != 0 {
+	if len(m.fields) == 0 && m.unknownIndex < 0 && t.NumField() != 0 {
 		return nil, fmt.Errorf("protobuf: %v has Go fields but no protobuf fields", t)
 	}
 	slices.SortFunc(m.fields, func(a, b field) int {

@@ -70,3 +70,34 @@ func ExampleDescription_Schema() {
 	//   string text = 1;
 	// }
 }
+
+func ExampleRawMessage_Unknown() {
+	type Event struct {
+		ID      uint64                 `protobuf:"1"`
+		Unknown protobuf.UnknownFields `protobuf:",unknown"`
+	}
+
+	// A newer sender added field 2.
+	raw := protobuf.RawMessage{0x08, 7, 0x10, 42}
+	for f, err := range raw.Unknown[Event]() {
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println("unexpected field", f.Number)
+	}
+
+	// Retain the new field while editing an older version of the message.
+	var event Event
+	if err := raw.Decode(&event); err != nil {
+		panic(err)
+	}
+	event.ID++
+	out, err := protobuf.Append(nil, &event)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("% x\n", out)
+	// Output:
+	// unexpected field 2
+	// 08 08 10 2a
+}

@@ -20,9 +20,10 @@ const maxMessageDepth = 100
 
 type message struct {
 	// Immutable after construction of the message graph.
-	typ      reflect.Type
-	fields   []field
-	byNumber map[protowire.Number]int
+	typ          reflect.Type
+	fields       []field
+	byNumber     map[protowire.Number]int
+	unknownIndex int // Struct field index, or -1 to discard unknown fields.
 }
 
 func (m *message) append(dst []byte, v reflect.Value, depth int) ([]byte, error) {
@@ -38,7 +39,26 @@ func (m *message) append(dst []byte, v reflect.Value, depth int) ([]byte, error)
 			return dst, fmt.Errorf("protobuf: %v.%s: %w", m.typ, f.name, err)
 		}
 	}
+	if m.unknownIndex >= 0 {
+		raw := UnknownFields(v.Field(m.unknownIndex).Bytes())
+		if err := m.validateUnknown(raw); err != nil {
+			return dst, err
+		}
+		b = append(b, raw...)
+	}
 	return b, nil
+}
+
+func (m *message) validateUnknown(raw UnknownFields) error {
+	for f, err := range raw.Iter() {
+		if err != nil {
+			return fmt.Errorf("protobuf: %v: invalid unknown fields: %w", m.typ, err)
+		}
+		if m.fieldForNumber(f.Number) != nil {
+			return fmt.Errorf("protobuf: %v: unknown fields contain declared field %d", m.typ, f.Number)
+		}
+	}
+	return nil
 }
 
 func (m *message) unmarshal(data []byte, dst reflect.Value) error {
@@ -84,6 +104,7 @@ func (d *decoder) consume(m *message, b []byte, v reflect.Value, only *field) (b
 		if !num.IsValid() {
 			return false, fmt.Errorf("protobuf: %v: invalid field number %d", m.typ, num)
 		}
+		start := b
 		b = b[n:]
 		var f *field
 		dst := v
@@ -95,11 +116,15 @@ func (d *decoder) consume(m *message, b []byte, v reflect.Value, only *field) (b
 			f = only
 		}
 		if f == nil {
-			n := protowire.ConsumeFieldValue(num, typ, b)
-			if n < 0 {
-				return false, fmt.Errorf("protobuf: %v: field %d: %w", m.typ, num, protowire.ParseError(n))
+			size := protowire.ConsumeFieldValue(num, typ, b)
+			if size < 0 {
+				return false, fmt.Errorf("protobuf: %v: field %d: %w", m.typ, num, protowire.ParseError(size))
 			}
-			b = b[n:]
+			if only == nil && m.unknownIndex >= 0 {
+				u := v.Field(m.unknownIndex)
+				u.SetBytes(append(u.Bytes(), start[:n+size]...))
+			}
+			b = b[size:]
 			continue
 		}
 		n, err := d.consumeField(f, b, typ, dst)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"reflect"
 	"slices"
@@ -104,6 +105,23 @@ type wireDetail struct {
 	Text string `protobuf:"2,name=text"`
 }
 
+type unknownEvent struct {
+	Unknown  UnknownFields    `protobuf:",unknown"`
+	Counter  int32            `protobuf:"1"`
+	Detail   *unknownDetail   `protobuf:"8"`
+	Messages []*unknownDetail `protobuf:"9"`
+}
+
+type unknownDetail struct {
+	Code    uint32        `protobuf:"1"`
+	Text    string        `protobuf:"2"`
+	Unknown UnknownFields `protobuf:",unknown"`
+}
+
+type unknownOnly struct {
+	Unknown UnknownFields `protobuf:",unknown"`
+}
+
 type recursiveEvent struct {
 	Next *recursiveEvent `protobuf:"1"`
 }
@@ -143,42 +161,7 @@ const (
 )
 
 func FuzzWireCompatibility(f *testing.F) {
-	const schema = `
-name: "wire_event.proto"
-syntax: "proto3"
-message_type: {
-  name: "wireEvent"
-  oneof_decl: { name: "_optional_text" }
-  oneof_decl: { name: "_present" }
-  field: {name: "counter" number: 1 type: TYPE_INT32}
-  field: {name: "delta" number: 2 type: TYPE_SINT64}
-  field: {name: "active" number: 3 type: TYPE_BOOL}
-  field: {name: "ratio" number: 4 type: TYPE_FLOAT}
-  field: {name: "offset" number: 5 type: TYPE_DOUBLE}
-  field: {name: "counts" number: 6 type: TYPE_UINT64 label: LABEL_REPEATED}
-  field: {name: "text" number: 7 type: TYPE_STRING}
-  field: {name: "detail" number: 8 type: TYPE_MESSAGE type_name: ".wireDetail"}
-  field: {name: "messages" number: 9 type: TYPE_MESSAGE type_name: ".wireDetail" label: LABEL_REPEATED}
-  field: {name: "optional_text" number: 10 type: TYPE_STRING proto3_optional: true oneof_index: 0}
-  field: {name: "tags" number: 11 type: TYPE_BYTES label: LABEL_REPEATED}
-  field: {name: "empty" number: 12 type: TYPE_MESSAGE type_name: ".wireDetail"}
-  field: {name: "present" number: 13 type: TYPE_BYTES proto3_optional: true oneof_index: 1}
-  field: {name: "data" number: 14 type: TYPE_BYTES}
-}
-message_type: {
-  name: "wireDetail"
-  field: {name: "code" number: 1 type: TYPE_UINT32}
-  field: {name: "text" number: 2 type: TYPE_STRING}
-}`
-	var desc descriptorpb.FileDescriptorProto
-	if err := prototext.Unmarshal([]byte(schema), &desc); err != nil {
-		f.Fatal(err)
-	}
-	fd, err := protodesc.NewFile(&desc, nil)
-	if err != nil {
-		f.Fatal(err)
-	}
-	md := fd.Messages().ByName("wireEvent")
+	md := wireDescriptor(f)
 
 	f.Add([]byte{})
 	f.Add([]byte{
@@ -247,6 +230,149 @@ message_type: {
 			!sameWireFloat(out.Get(md.Fields().ByNumber(5)).Float(), ref.Get(md.Fields().ByNumber(5)).Float()) {
 			t.Fatalf("reference decoded Append(%x) as %v, want %v", encoded, out, ref)
 		}
+	})
+}
+
+func TestUnknownFields(t *testing.T) {
+	t.Parallel()
+	t.Run("Iter", func(t *testing.T) {
+		t.Parallel()
+		u := UnknownFields{0x18, 5}
+		n := 0
+		for f, err := range u.Iter() {
+			if err != nil || f.Number != 3 || len(f.Value) != 1 || &f.Value[0] != &u[1] {
+				t.Fatalf("Iter = %v, %v", f, err)
+			}
+			n++
+		}
+		if n != 1 {
+			t.Fatalf("got %d fields, want one", n)
+		}
+	})
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+		t.Run("round trip", func(t *testing.T) {
+			t.Parallel()
+			b := []byte{
+				0x7b, 0x08, 7, 0x7c, // Unknown group containing a field numbered like Counter.
+				0x42, 4, 0x18, 5, 0x08, 7, // First Detail occurrence, with unknown field before Code.
+				0x08, 5, // Counter.
+				0x42, 6, 0x12, 1, 'a', 0x18, 0x82, 0, // Second Detail occurrence, with an overlong unknown varint.
+				0x4a, 3, 0x22, 1, 0xff, // First repeated message, with unknown bytes.
+				0x4a, 5, 0x25, 0x12, 0x34, 0x56, 0x78, // Second repeated message, with unknown fixed32.
+				0x81, 1, 0, 1, 2, 3, 4, 5, 6, 7, // Unknown fixed64.
+				0xf8, 0, 0x81, 0, // Unknown field 15 again, with an overlong tag and value.
+			}
+			md := wireDescriptor(t)
+			ref := dynamicpb.NewMessage(md)
+			if err := proto.Unmarshal(b, ref); err != nil {
+				t.Fatal(err)
+			}
+			var kept unknownEvent
+			if err := Unmarshal(b, &kept); err != nil {
+				t.Fatal(err)
+			}
+			clear(b)
+			want := unknownEvent{
+				Counter: 5,
+				Detail:  &unknownDetail{Code: 7, Text: "a", Unknown: UnknownFields{0x18, 5, 0x18, 0x82, 0}},
+				Messages: []*unknownDetail{
+					{Unknown: UnknownFields{0x22, 1, 0xff}},
+					{Unknown: UnknownFields{0x25, 0x12, 0x34, 0x56, 0x78}},
+				},
+				Unknown: UnknownFields{0x7b, 0x08, 7, 0x7c, 0x81, 1, 0, 1, 2, 3, 4, 5, 6, 7, 0xf8, 0, 0x81, 0},
+			}
+			if !reflect.DeepEqual(kept, want) {
+				t.Fatalf("Unmarshal = %+v, want %+v", kept, want)
+			}
+			encoded, err := Append(nil, &kept)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantWire := []byte{
+				0x08, 5,
+				0x42, 10, 0x08, 7, 0x12, 1, 'a', 0x18, 5, 0x18, 0x82, 0,
+				0x4a, 3, 0x22, 1, 0xff,
+				0x4a, 5, 0x25, 0x12, 0x34, 0x56, 0x78,
+				0x7b, 0x08, 7, 0x7c, 0x81, 1, 0, 1, 2, 3, 4, 5, 6, 7, 0xf8, 0, 0x81, 0,
+			}
+			if !bytes.Equal(encoded, wantWire) {
+				t.Fatalf("Append = %x, want %x", encoded, wantWire)
+			}
+			out := dynamicpb.NewMessage(md)
+			if err := proto.Unmarshal(encoded, out); err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(out, ref) {
+				t.Fatalf("official runtime decoded round trip as %v, want %v", out, ref)
+			}
+			if err := Unmarshal(nil, &kept); err != nil || !reflect.DeepEqual(kept, unknownEvent{}) {
+				t.Fatalf("Unmarshal of empty input = %+v, %v", kept, err)
+			}
+		})
+		t.Run("unknown only", func(t *testing.T) {
+			t.Parallel()
+			const wantSchema = "syntax = \"proto3\";\n\nmessage unknownOnly {\n}\n"
+			if s, err := Schema[unknownOnly](); err != nil || s != wantSchema {
+				t.Fatalf("Schema = %q, %v, want %q", s, err, wantSchema)
+			}
+			b := []byte{0x08, 5}
+			var got unknownOnly
+			if err := Unmarshal(b, &got); err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := Append(nil, got)
+			if err != nil || !bytes.Equal(encoded, b) {
+				t.Fatalf("Append = %x, %v, want %x", encoded, err, b)
+			}
+		})
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+		t.Run("invalid retained data", func(t *testing.T) {
+			t.Parallel()
+			for _, c := range []struct {
+				name string
+				b    UnknownFields
+			}{
+				{name: "truncated value", b: UnknownFields{0x78}},
+				{name: "unmatched group", b: UnknownFields{0x7b, 0x08, 7}},
+				{name: "invalid field number", b: UnknownFields{0, 1}},
+				{name: "known field", b: UnknownFields{0x08, 5}},
+				{name: "known field with a different wire type", b: UnknownFields{0x0a, 0}},
+			} {
+				t.Run(c.name, func(t *testing.T) {
+					t.Parallel()
+					prefix := []byte{0xff}
+					got, err := Append(prefix, unknownEvent{Counter: 7, Unknown: c.b})
+					if err == nil || !bytes.Equal(got, []byte{0xff}) {
+						t.Fatalf("Append = %x, %v, want original prefix and an error", got, err)
+					}
+				})
+			}
+		})
+		t.Run("invalid input preserves destination", func(t *testing.T) {
+			t.Parallel()
+			for _, c := range []struct {
+				name string
+				b    []byte
+				err  string
+			}{
+				{name: "truncated unknown field", b: []byte{0x78}, err: "unexpected EOF"},
+				{name: "known field with a different wire type", b: []byte{0x0a, 0}, err: "Counter: wire type 2, expected 0"},
+			} {
+				t.Run(c.name, func(t *testing.T) {
+					t.Parallel()
+					b := append([]byte{0x08, 5, 0x78, 1}, c.b...)
+					got := unknownEvent{Counter: 7, Unknown: UnknownFields{0x78, 2}}
+					checkErrorContains(t, Unmarshal(b, &got), c.err)
+					want := unknownEvent{Counter: 7, Unknown: UnknownFields{0x78, 2}}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("Unmarshal changed destination to %+v, want %+v", got, want)
+					}
+				})
+			}
+		})
 	})
 }
 
@@ -639,6 +765,22 @@ message schemaChild {
 		type timeField struct {
 			At time.Time `protobuf:"1"`
 		}
+		type unknownWrongType struct {
+			Data []byte `protobuf:",unknown"`
+		}
+		type unknownPrivate struct {
+			data UnknownFields `protobuf:",unknown"` //nolint:unused // Schema checks the rejected private field through reflection.
+		}
+		type unknownNumber struct {
+			Data UnknownFields `protobuf:"1,unknown"`
+		}
+		type unknownExtraOption struct {
+			Data UnknownFields `protobuf:",unknown,name=data"`
+		}
+		type unknownDuplicate struct {
+			First  UnknownFields `protobuf:",unknown"`
+			Second UnknownFields `protobuf:",unknown"`
+		}
 		t.Run("distinct types with the same message name", func(t *testing.T) {
 			t.Parallel()
 			type detail struct {
@@ -677,6 +819,11 @@ message schemaChild {
 			{name: "tagged private field", schema: Schema[privateField], err: "tagged field must be exported"},
 			{name: "untagged nested struct", schema: Schema[timeField], err: "time.Time has Go fields but no protobuf fields"},
 			{name: "unnamed struct", schema: Schema[struct{}], err: "is not a named struct with a valid protobuf identifier"},
+			{name: "unknown field with a different type", schema: Schema[unknownWrongType], err: "unknown field storage must be an exported UnknownFields field"},
+			{name: "private unknown field", schema: Schema[unknownPrivate], err: "unknown field storage must be an exported UnknownFields field"},
+			{name: "unknown field with a number", schema: Schema[unknownNumber], err: `invalid or duplicate protobuf option "unknown"`},
+			{name: "unknown field with an extra option", schema: Schema[unknownExtraOption], err: `invalid protobuf field number ""`},
+			{name: "multiple unknown fields", schema: Schema[unknownDuplicate], err: "multiple unknown field containers"},
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
@@ -801,10 +948,63 @@ func TestRawMessage(t *testing.T) {
 			}
 		})
 	})
+	t.Run("Unknown", func(t *testing.T) {
+		t.Parallel()
+		t.Run("valid", func(t *testing.T) {
+			t.Parallel()
+			m := RawMessage{0x10, 3, 0x42, 2, 0x18, 4, 0x08, 1, 0x10, 5}
+			seq := m.Unknown[unknownEvent]()
+			for f, err := range seq {
+				if err != nil || f.Number != 2 || len(f.Value) != 1 || &f.Value[0] != &m[1] {
+					t.Fatalf("first field = %v, %v", f, err)
+				}
+				break
+			}
+			var got []Field
+			for f, err := range seq {
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, f)
+			}
+			want := []Field{{Number: 2, Value: []byte{3}}, {Number: 2, Value: []byte{5}}}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("Unknown = %v, want %v", got, want)
+			}
+		})
+		t.Run("error", func(t *testing.T) {
+			t.Parallel()
+			for _, seq := range []iter.Seq2[Field, error]{
+				RawMessage(nil).Unknown[int](),
+				RawMessage{0x08}.Unknown[wireDetail](),
+				RawMessage{0x18}.Unknown[wireDetail](),
+			} {
+				n := 0
+				for f, err := range seq {
+					if err == nil || !reflect.DeepEqual(f, Field{}) {
+						t.Fatalf("Unknown = %v, %v", f, err)
+					}
+					n++
+				}
+				if n != 1 {
+					t.Fatalf("got %d errors, want one", n)
+				}
+			}
+		})
+	})
 	t.Run("DecodeField", func(t *testing.T) {
 		t.Parallel()
 		t.Run("valid", func(t *testing.T) {
 			t.Parallel()
+			t.Run("preserve unrelated unknowns", func(t *testing.T) {
+				t.Parallel()
+				got := unknownEvent{Unknown: UnknownFields{0x18, 3}}
+				m := RawMessage{0x10, 5, 0x08, 7}
+				present, err := m.DecodeField(1, &got)
+				if err != nil || !present || got.Counter != 7 || !bytes.Equal(got.Unknown, []byte{0x18, 3}) {
+					t.Fatalf("DecodeField = %+v, %v, %v", got, present, err)
+				}
+			})
 			t.Run("last zigzag occurrence skips unrelated contents", func(t *testing.T) {
 				t.Parallel()
 				// The unselected string field contains invalid UTF-8.
@@ -1034,6 +1234,22 @@ func BenchmarkRawMessage(b *testing.B) {
 			}
 		}
 	})
+	b.Run("Unknown", func(b *testing.B) {
+		b.SetBytes(int64(len(m)))
+		b.ReportAllocs()
+		for b.Loop() {
+			n := 0
+			for f, err := range m.Unknown[unknownEvent]() {
+				if err != nil {
+					b.Fatal(err)
+				}
+				n += len(f.Value)
+			}
+			if n == 0 {
+				b.Fatal("Unknown yielded no value bytes")
+			}
+		}
+	})
 	b.Run("DecodeField", func(b *testing.B) {
 		b.SetBytes(int64(len(m)))
 		b.ReportAllocs()
@@ -1094,6 +1310,45 @@ func checkErrorContains(t *testing.T, err error, want string) {
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("error = %v, want an error containing %q", err, want)
 	}
+}
+
+func wireDescriptor(t testing.TB) protoreflect.MessageDescriptor {
+	const schema = `
+name: "wire_event.proto"
+syntax: "proto3"
+message_type: {
+  name: "wireEvent"
+  oneof_decl: { name: "_optional_text" }
+  oneof_decl: { name: "_present" }
+  field: {name: "counter" number: 1 type: TYPE_INT32}
+  field: {name: "delta" number: 2 type: TYPE_SINT64}
+  field: {name: "active" number: 3 type: TYPE_BOOL}
+  field: {name: "ratio" number: 4 type: TYPE_FLOAT}
+  field: {name: "offset" number: 5 type: TYPE_DOUBLE}
+  field: {name: "counts" number: 6 type: TYPE_UINT64 label: LABEL_REPEATED}
+  field: {name: "text" number: 7 type: TYPE_STRING}
+  field: {name: "detail" number: 8 type: TYPE_MESSAGE type_name: ".wireDetail"}
+  field: {name: "messages" number: 9 type: TYPE_MESSAGE type_name: ".wireDetail" label: LABEL_REPEATED}
+  field: {name: "optional_text" number: 10 type: TYPE_STRING proto3_optional: true oneof_index: 0}
+  field: {name: "tags" number: 11 type: TYPE_BYTES label: LABEL_REPEATED}
+  field: {name: "empty" number: 12 type: TYPE_MESSAGE type_name: ".wireDetail"}
+  field: {name: "present" number: 13 type: TYPE_BYTES proto3_optional: true oneof_index: 1}
+  field: {name: "data" number: 14 type: TYPE_BYTES}
+}
+message_type: {
+  name: "wireDetail"
+  field: {name: "code" number: 1 type: TYPE_UINT32}
+  field: {name: "text" number: 2 type: TYPE_STRING}
+}`
+	var desc descriptorpb.FileDescriptorProto
+	if err := prototext.Unmarshal([]byte(schema), &desc); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := protodesc.NewFile(&desc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fd.Messages().ByName("wireEvent")
 }
 
 func wireFixture(t *testing.T) ([]byte, wireEvent) {
