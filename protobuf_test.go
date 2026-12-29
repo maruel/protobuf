@@ -59,6 +59,29 @@ func (c *testCode) UnmarshalText(b []byte) error {
 	return nil
 }
 
+type pointerMillis testMillis
+
+func (m *pointerMillis) MarshalProtoInt64() int64 { return m.ms }
+
+func (m *pointerMillis) UnmarshalProtoInt64(n int64) error {
+	return (*testMillis)(m).UnmarshalProtoInt64(n)
+}
+
+type pointerCode testCode
+
+func (c *pointerCode) MarshalText() ([]byte, error) {
+	return testCode(*c).MarshalText()
+}
+
+func (c *pointerCode) UnmarshalText(b []byte) error {
+	return (*testCode)(c).UnmarshalText(b)
+}
+
+type pointerEvent struct {
+	Time pointerMillis `protobuf:"1,int64"`
+	Code pointerCode   `protobuf:"2,text"`
+}
+
 // ScalarEvent shares a name with the external description test fixture.
 type ScalarEvent struct {
 	Time  testMillis   `protobuf:"1,int64"`
@@ -380,6 +403,32 @@ func TestAppend(t *testing.T) {
 	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
+		t.Run("pointer receiver codecs", func(t *testing.T) {
+			t.Parallel()
+			type batch struct {
+				Event  pointerEvent    `protobuf:"1"`
+				At     *pointerMillis  `protobuf:"2,int64"`
+				Tag    *pointerCode    `protobuf:"3,text"`
+				Deltas []pointerMillis `protobuf:"4,int64,zigzag"`
+				Tags   []pointerCode   `protobuf:"5,text"`
+			}
+			v := batch{
+				Event: pointerEvent{Time: pointerMillis{150}, Code: pointerCode("a")},
+				At:    &pointerMillis{}, Tag: new(pointerCode),
+				Deltas: []pointerMillis{{-2}, {0}}, Tags: []pointerCode{{'b'}, nil},
+			}
+			want := []byte{10, 7, 8, 150, 1, 18, 2, 'x', 'a', 16, 0, 26, 0, 34, 2, 3, 0, 42, 2, 'x', 'b', 42, 0}
+			for _, input := range []any{v, &v} {
+				got, err := Append(nil, input)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("Append(%T) = %x, %v, want %x", input, got, err, want)
+				}
+			}
+			var got batch
+			if err := Unmarshal(want, &got); err != nil || !reflect.DeepEqual(got, v) {
+				t.Fatalf("Unmarshal = %+v, %v, want %+v", got, err, v)
+			}
+		})
 		t.Run("custom scalars", func(t *testing.T) {
 			t.Parallel()
 			v := ScalarEvent{Time: testMillis{150}, Delta: []testMillis{{-2}, {0}}, At: &testMillis{}, Code: testCode("a"), Raw: testCode("a"), Tags: []testCode{{'b'}, {}}}
@@ -1127,10 +1176,16 @@ func TestRawMessage(t *testing.T) {
 }
 
 func BenchmarkAppend(b *testing.B) {
+	pointers := pointerEvent{Time: pointerMillis{150}, Code: pointerCode("a")}
+	scalars := ScalarEvent{Time: testMillis{150}, Code: testCode("a")}
 	for _, tc := range []struct {
 		name string
 		v    any
 	}{
+		{"pointerCodecs", &pointers},
+		{"pointerCodecsValue", pointers},
+		{"scalars", &scalars},
+		{"scalarsValue", scalars},
 		{"event", new(benchmarkWireEvent())},
 		{"stats", new(benchmarkStats(repeatedIDs))},
 	} {

@@ -18,8 +18,9 @@
 // The int64 tag option uses [Int64Marshaler] and [Int64Unmarshaler] to
 // represent a custom value as int64 (sint64 with zigzag). The text option
 // uses [encoding.TextMarshaler] and [encoding.TextUnmarshaler] for a UTF-8
-// string. The value must implement marshaling and its pointer must implement
-// unmarshaling. For a slice other than a byte slice, the option applies to
+// string. Marshal methods may use value or pointer receivers. The pointer
+// must implement unmarshaling. Marshal methods must not modify the receiver.
+// For a slice other than a byte slice, the option applies to
 // each element, even when the slice type itself implements the codec.
 // Without these options, methods do not affect the wire format.
 // As with native scalars, a non-pointer Go zero value is omitted. Codecs must
@@ -69,6 +70,8 @@ type Int64Unmarshaler interface {
 // message can be a named struct or a non-nil pointer to one. Keep the appended
 // region disjoint from the message's byte fields. To reuse the output buffer
 // after consuming the result, pass it back as dst[:0] on the next call.
+// For a pointer-only marshaler on a non-addressable field, Append takes
+// a shallow copy of the field. Pass a pointer to the message to avoid this copy.
 // Append writes retained [UnknownFields] after the declared fields. It rejects
 // malformed unknown fields and numbers declared by the containing message.
 func Append(dst []byte, v any) ([]byte, error) {
@@ -344,13 +347,15 @@ func buildField(sf *reflect.StructField, index int, tag string, seen map[string]
 	}
 	switch codec {
 	case "int64":
-		if !t.Implements(reflect.TypeFor[Int64Marshaler]()) || !reflect.PointerTo(t).Implements(reflect.TypeFor[Int64Unmarshaler]()) {
-			return field{}, fmt.Errorf("int64 requires %v to implement Int64Marshaler and *%v to implement Int64Unmarshaler", t, t)
+		ptr := reflect.PointerTo(t)
+		if !ptr.Implements(reflect.TypeFor[Int64Marshaler]()) || !ptr.Implements(reflect.TypeFor[Int64Unmarshaler]()) {
+			return field{}, fmt.Errorf("int64 requires *%v to implement Int64Marshaler and Int64Unmarshaler", t)
 		}
 		f.kind = protoreflect.Int64Kind
 	case "text":
-		if !t.Implements(reflect.TypeFor[encoding.TextMarshaler]()) || !reflect.PointerTo(t).Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
-			return field{}, fmt.Errorf("text requires %v to implement encoding.TextMarshaler and *%v to implement encoding.TextUnmarshaler", t, t)
+		ptr := reflect.PointerTo(t)
+		if !ptr.Implements(reflect.TypeFor[encoding.TextMarshaler]()) || !ptr.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
+			return field{}, fmt.Errorf("text requires *%v to implement encoding.TextMarshaler and encoding.TextUnmarshaler", t)
 		}
 		f.kind = protoreflect.StringKind
 	default:

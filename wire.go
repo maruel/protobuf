@@ -316,11 +316,28 @@ func (f *field) append(b []byte, v reflect.Value, depth int) ([]byte, error) {
 	return f.appendValue(b, v, depth)
 }
 
+// marshaler returns v as M. For a field of type T, buildField verifies
+// that *T implements M.
+// Prefer the address to avoid boxing a copy for value receivers.
+func marshaler[M any](v reflect.Value) M {
+	if v.CanAddr() {
+		v = v.Addr()
+	} else if m, ok := reflect.TypeAssert[M](v); ok {
+		return m
+	} else {
+		p := reflect.New(v.Type())
+		p.Elem().Set(v)
+		v = p
+	}
+	m, _ := reflect.TypeAssert[M](v)
+	return m
+}
+
 func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error) {
 	switch f.kind {
 	case protoreflect.StringKind:
 		if f.custom {
-			m, _ := reflect.TypeAssert[encoding.TextMarshaler](v)
+			m := marshaler[encoding.TextMarshaler](v)
 			text, err := m.MarshalText()
 			if err != nil {
 				return b, err
@@ -351,12 +368,7 @@ func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error
 
 func (f *field) appendNumeric(b []byte, v reflect.Value) []byte {
 	if f.custom {
-		if v.CanAddr() {
-			// The pointer method set includes the value method. Using the
-			// address avoids boxing a copy of the field in an interface.
-			v = v.Addr()
-		}
-		m, _ := reflect.TypeAssert[Int64Marshaler](v)
+		m := marshaler[Int64Marshaler](v)
 		i := m.MarshalProtoInt64()
 		if f.kind == protoreflect.Sint64Kind {
 			return protowire.AppendVarint(b, protowire.EncodeZigZag(i))
