@@ -8,11 +8,18 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 type testMillis struct{ ms int64 } //nolint:recvcheck // Marshaling reads a value and unmarshaling updates its pointer.
@@ -134,6 +141,114 @@ const (
 	uniqueIDs   statsIDs = "uniqueIDs"
 	withoutIDs  statsIDs = "withoutIDs"
 )
+
+func FuzzWireCompatibility(f *testing.F) {
+	const schema = `
+name: "wire_event.proto"
+syntax: "proto3"
+message_type: {
+  name: "wireEvent"
+  oneof_decl: { name: "_optional_text" }
+  oneof_decl: { name: "_present" }
+  field: {name: "counter" number: 1 type: TYPE_INT32}
+  field: {name: "delta" number: 2 type: TYPE_SINT64}
+  field: {name: "active" number: 3 type: TYPE_BOOL}
+  field: {name: "ratio" number: 4 type: TYPE_FLOAT}
+  field: {name: "offset" number: 5 type: TYPE_DOUBLE}
+  field: {name: "counts" number: 6 type: TYPE_UINT64 label: LABEL_REPEATED}
+  field: {name: "text" number: 7 type: TYPE_STRING}
+  field: {name: "detail" number: 8 type: TYPE_MESSAGE type_name: ".wireDetail"}
+  field: {name: "messages" number: 9 type: TYPE_MESSAGE type_name: ".wireDetail" label: LABEL_REPEATED}
+  field: {name: "optional_text" number: 10 type: TYPE_STRING proto3_optional: true oneof_index: 0}
+  field: {name: "tags" number: 11 type: TYPE_BYTES label: LABEL_REPEATED}
+  field: {name: "empty" number: 12 type: TYPE_MESSAGE type_name: ".wireDetail"}
+  field: {name: "present" number: 13 type: TYPE_BYTES proto3_optional: true oneof_index: 1}
+  field: {name: "data" number: 14 type: TYPE_BYTES}
+}
+message_type: {
+  name: "wireDetail"
+  field: {name: "code" number: 1 type: TYPE_UINT32}
+  field: {name: "text" number: 2 type: TYPE_STRING}
+}`
+	var desc descriptorpb.FileDescriptorProto
+	if err := prototext.Unmarshal([]byte(schema), &desc); err != nil {
+		f.Fatal(err)
+	}
+	fd, err := protodesc.NewFile(&desc, nil)
+	if err != nil {
+		f.Fatal(err)
+	}
+	md := fd.Messages().ByName("wireEvent")
+
+	f.Add([]byte{})
+	f.Add([]byte{
+		0x30, 0x01, // Unpacked count.
+		0x42, 0x02, 0x08, 0x05, // Detail.code.
+		0x32, 0x03, 0x00, 0x96, 0x01, // Packed counts, including a multibyte varint.
+		0x08, 0x06, // Counter, out of field-number order.
+		0x7b, 0x08, 0x07, 0x7c, // Unknown group.
+		0x42, 0x05, 0x12, 0x01, 'a', 0x18, 0x01, // Detail.text and an unknown nested field.
+		0x4a, 0x02, 0x08, 0x07, 0x4a, 0x00, // Repeated submessages, including an empty one.
+		0x30, 0x02, 0x32, 0x00, // Unpacked count followed by empty packed occurrence.
+		0x08, 0x09, // Duplicate counter.
+		0x52, 0x00, 0x5a, 0x00, 0x5a, 0x01, 0xff, 0x6a, 0x00, // Explicit empty and repeated values.
+	})
+	f.Add([]byte{
+		0x08, 0xe5, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, // Negative counter.
+		0x10, 0x21, 0x18, 0x02, // Zigzag delta and noncanonical true.
+		0x3a, 0x05, 'c', 'a', 'f', 0xc3, 0xa9, // Multibyte text.
+		0x52, 0x01, 'x', 0x52, 0x00, // Optional text overwritten with explicit default.
+		0x62, 0x02, 0x08, 0x04, 0x72, 0x03, 1, 2, 3, // Value submessage and bytes.
+	})
+	f.Add([]byte{0x25, 0, 0, 0, 0x80, 0x29, 0, 0, 0, 0, 0, 0, 0, 0x80})       // Signed zeros.
+	f.Add([]byte{0x25, 1, 0, 0x80, 0x7f, 0x29, 0, 0, 0, 0, 0, 0, 0xf0, 0xff}) // NaN and negative infinity.
+	f.Add([]byte{0x25, 0, 0, 0x80, 0x7f, 0x29, 1, 0, 0, 0, 0, 0, 0xf0, 0x7f}) // Positive infinity and NaN.
+	f.Add([]byte{0x08, 1, 0x32, 2, 0, 0x80})                                  // Truncated packed element.
+	f.Add([]byte{0x42, 1, 0x08})                                              // Truncated submessage field.
+	f.Add([]byte{0x3a, 1, 0xff})                                              // Invalid UTF-8.
+	f.Add([]byte{0x0a, 1, 1})                                                 // Wrong wire type for a known field.
+	f.Add([]byte{0x42, 2, 0x0a, 0})                                           // Wrong wire type inside a known submessage.
+	f.Add([]byte{0x80, 0x80, 0x80, 0x80, 0x10, 1})                            // Field number above the wire limit.
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if len(b) > 4096 {
+			return
+		}
+		ref := dynamicpb.NewMessage(md)
+		opt := proto.UnmarshalOptions{DiscardUnknown: true}
+		refErr := opt.Unmarshal(b, ref)
+		got := wireEvent{Counter: 7, Detail: &wireDetail{Code: 99}, Ignored: "previous value"}
+		err := Unmarshal(b, &got)
+		strict := refErr == nil && rejectsWireTag(b, md)
+		if (err != nil) != (refErr != nil || strict) {
+			t.Fatalf("Unmarshal(%x) = %v, reference = %v, stricter wire rules = %t", b, err, refErr, strict)
+		}
+		if err != nil {
+			want := wireEvent{Counter: 7, Detail: &wireDetail{Code: 99}, Ignored: "previous value"}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("Unmarshal(%x) changed destination on error: %+v", b, got)
+			}
+			return
+		}
+		checkWireEvent(t, &got, ref)
+
+		encoded, err := Append(nil, &got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := dynamicpb.NewMessage(md)
+		if err := proto.Unmarshal(encoded, out); err != nil {
+			t.Fatalf("reference rejected Append output %x: %v", encoded, err)
+		}
+		// A non-pointer message field always encodes, even if absent on input.
+		ref.Mutable(md.Fields().ByNumber(12))
+		if !proto.Equal(out, ref) ||
+			!sameWireFloat(out.Get(md.Fields().ByNumber(4)).Float(), ref.Get(md.Fields().ByNumber(4)).Float()) ||
+			!sameWireFloat(out.Get(md.Fields().ByNumber(5)).Float(), ref.Get(md.Fields().ByNumber(5)).Float()) {
+			t.Fatalf("reference decoded Append(%x) as %v, want %v", encoded, out, ref)
+		}
+	})
+}
 
 func TestAppend(t *testing.T) {
 	t.Parallel()
@@ -1006,4 +1121,105 @@ func wireFixture(t *testing.T) ([]byte, wireEvent) {
 		Present:      &empty,
 		Data:         wireBytes{1, 2, 3},
 	}
+}
+
+// rejectsWireTag identifies tags the official runtime can treat as unknown
+// but Unmarshal rejects, including tags inside known submessages.
+func rejectsWireTag(b []byte, md protoreflect.MessageDescriptor) bool {
+	for len(b) != 0 {
+		num, typ, n := protowire.ConsumeField(b)
+		if n < 0 {
+			return false
+		}
+		if fd := md.Fields().ByNumber(num); fd != nil {
+			var want protowire.Type
+			switch fd.Kind() {
+			case protoreflect.Int32Kind, protoreflect.Sint64Kind, protoreflect.BoolKind, protoreflect.Uint64Kind, protoreflect.Uint32Kind:
+				want = protowire.VarintType
+			case protoreflect.FloatKind:
+				want = protowire.Fixed32Type
+			case protoreflect.DoubleKind:
+				want = protowire.Fixed64Type
+			default:
+				want = protowire.BytesType
+			}
+			if typ != want && (!fd.IsPacked() || typ != protowire.BytesType) {
+				return true
+			}
+			if fd.Kind() == protoreflect.MessageKind {
+				_, _, tag := protowire.ConsumeTag(b)
+				body, _ := protowire.ConsumeBytes(b[tag:n])
+				if rejectsWireTag(body, fd.Message()) {
+					return true
+				}
+			}
+		}
+		b = b[n:]
+	}
+	return false
+}
+
+func checkWireEvent(t *testing.T, got *wireEvent, ref *dynamicpb.Message) {
+	fields := ref.Descriptor().Fields()
+	value := func(n protoreflect.FieldNumber) protoreflect.Value { return ref.Get(fields.ByNumber(n)) }
+	detail := func(m protoreflect.Message) *wireDetail {
+		f := m.Descriptor().Fields()
+		return &wireDetail{
+			Code: uint32(m.Get(f.ByNumber(1)).Uint()), //nolint:gosec // The descriptor specifies uint32.
+			Text: m.Get(f.ByNumber(2)).String(),
+		}
+	}
+	want := wireEvent{
+		Counter: int32(value(1).Int()), //nolint:gosec // The descriptor specifies int32.
+		Delta:   value(2).Int(),
+		Active:  value(3).Bool(),
+		Text:    value(7).String(),
+	}
+	if ref.Has(fields.ByNumber(8)) {
+		want.Detail = detail(value(8).Message())
+	}
+	if ref.Has(fields.ByNumber(10)) {
+		want.OptionalText = new(value(10).String())
+	}
+	if ref.Has(fields.ByNumber(12)) {
+		want.Empty = *detail(value(12).Message())
+	}
+	if (got.Present != nil) != ref.Has(fields.ByNumber(13)) ||
+		(got.Present != nil && !bytes.Equal(*got.Present, value(13).Bytes())) {
+		t.Fatalf("Unmarshal optional bytes = %v, reference = %v", got.Present, ref)
+	}
+	counts := value(6).List()
+	for i := range counts.Len() {
+		want.Counts = append(want.Counts, counts.Get(i).Uint())
+	}
+	msgs := value(9).List()
+	for i := range msgs.Len() {
+		want.Messages = append(want.Messages, detail(msgs.Get(i).Message()))
+	}
+	tags := value(11).List()
+	for i := range tags.Len() {
+		want.Tags = append(want.Tags, tags.Get(i).Bytes())
+	}
+	if !slices.EqualFunc(got.Tags, want.Tags, bytes.Equal) || !bytes.Equal(got.Data, value(14).Bytes()) {
+		t.Fatalf("Unmarshal bytes = %x, %x, want tags and data from %v", got.Tags, got.Data, ref)
+	}
+	if !sameWireFloat(float64(got.Ratio), value(4).Float()) || !sameWireFloat(got.Offset, value(5).Float()) {
+		t.Fatalf("Unmarshal floats = %v, %v, want %v, %v", got.Ratio, got.Offset, value(4).Float(), value(5).Float())
+	}
+	v := *got
+	v.Ratio = 0
+	v.Offset = 0
+	v.Tags = nil
+	v.Present = nil
+	v.Data = nil
+	want.Tags = nil
+	if !reflect.DeepEqual(v, want) {
+		t.Fatalf("Unmarshal = %+v, want fields from %v", got, ref)
+	}
+}
+
+func sameWireFloat(x, y float64) bool {
+	// Protobuf considers all NaNs equal. Compare the other bit patterns so
+	// the sign of zero is checked as well.
+	return math.Float64bits(x) == math.Float64bits(y) || (math.IsNaN(x) && math.IsNaN(y))
 }

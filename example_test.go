@@ -3,6 +3,7 @@ package protobuf_test
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 
 	"github.com/maruel/protobuf"
 )
@@ -34,4 +35,38 @@ func ExampleRawMessage_Iter() {
 	// Output:
 	// field 1, wire type 0, value 2a
 	// field 2, wire type 2, value 0773746172746564
+}
+
+func ExampleDescription_Schema() {
+	type Event struct {
+		Text string `protobuf:"1,name=text"`
+	}
+	type Envelope struct {
+		Events []Event `protobuf:"1,name=events"`
+	}
+	desc, err := protobuf.Describe(reflect.TypeFor[Envelope]())
+	if err != nil {
+		panic(err)
+	}
+	src, err := desc.Schema(protobuf.SchemaOptions{
+		Package:  "events.v1",
+		Reserved: map[reflect.Type][]int{reflect.TypeFor[Event](): {3}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Print(src)
+	// Output:
+	// syntax = "proto3";
+	//
+	// package events.v1;
+	//
+	// message Envelope {
+	//   repeated .events.v1.Event events = 1;
+	// }
+	//
+	// message Event {
+	//   reserved 3;
+	//   string text = 1;
+	// }
 }

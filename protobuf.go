@@ -66,7 +66,8 @@ type Int64Unmarshaler interface {
 // Append appends a struct's proto3 encoding to dst. Pass nil to start with an
 // empty destination. On error it returns dst at its original length. The
 // message can be a named struct or a non-nil pointer to one. Keep the appended
-// region disjoint from the message's byte fields.
+// region disjoint from the message's byte fields. To reuse the output buffer
+// after consuming the result, pass it back as dst[:0] on the next call.
 func Append(dst []byte, v any) ([]byte, error) {
 	rv := reflect.Indirect(reflect.ValueOf(v))
 	if !rv.IsValid() {
@@ -105,7 +106,7 @@ func Schema[T any]() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return d.Proto3(), nil
+	return d.Schema(SchemaOptions{})
 }
 
 // Field is one occurrence of a field in a protobuf message's wire encoding.

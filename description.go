@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"slices"
 	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -32,6 +33,17 @@ func Describe(ts ...reflect.Type) (*Description, error) {
 	return d, nil
 }
 
+// SchemaOptions controls the proto3 declarations emitted by [Description.Schema].
+// The zero value omits the package and all reservations.
+type SchemaOptions struct {
+	// Package is a dot-separated protobuf package name. Empty omits the package.
+	Package string
+	// Reserved lists retired field numbers by Go message type. The message
+	// must be part of the description. Numbers must be unique within that
+	// message and must not be in use. Schema does not modify these slices.
+	Reserved map[reflect.Type][]int
+}
+
 // Description is an immutable proto3 schema for a set of Go types.
 type Description struct {
 	messages []*message
@@ -49,29 +61,52 @@ func (d *Description) Messages() iter.Seq[MessageDescription] {
 	}
 }
 
-// Proto3 returns a standalone proto3 file for the described messages.
-func (d *Description) Proto3() string {
+// Schema returns a standalone proto3 file with the specified package and
+// field reservations. Invalid options return an empty string and an error.
+func (d *Description) Schema(opts SchemaOptions) (string, error) {
 	var b strings.Builder
 	b.WriteString("syntax = \"proto3\";\n")
+	if opts.Package != "" {
+		if !protoreflect.FullName(opts.Package).IsValid() {
+			return "", fmt.Errorf("protobuf: invalid package name %q", opts.Package)
+		}
+		fmt.Fprintf(&b, "\npackage %s;\n", opts.Package)
+	}
+	for t := range opts.Reserved {
+		if !slices.ContainsFunc(d.messages, func(m *message) bool { return m.typ == t }) {
+			return "", fmt.Errorf("protobuf: reserved numbers for unknown protobuf message %v", t)
+		}
+	}
 	for m := range d.Messages() {
 		fmt.Fprintf(&b, "\nmessage %s {\n", m.Type.Name())
+		if numbers := opts.Reserved[m.Type]; len(numbers) != 0 {
+			b.WriteString("  reserved ")
+			sorted := slices.Sorted(slices.Values(numbers))
+			for i, n := range sorted {
+				if n < 1 || n > int(protowire.MaxValidNumber) || i > 0 && sorted[i-1] == n {
+					return "", fmt.Errorf("protobuf: %v: invalid or duplicate reserved number %d", m.Type, n)
+				}
+				if f := m.message.fieldForNumber(protowire.Number(n)); f != nil {
+					return "", fmt.Errorf("protobuf: %v: field %s uses reserved number %d", m.Type, f.name, n)
+				}
+				if i != 0 {
+					b.WriteString(", ")
+				}
+				fmt.Fprint(&b, n)
+			}
+			b.WriteString(";\n")
+		}
 		for f := range m.Fields() {
 			b.WriteString("  ")
-			switch {
-			case f.Repeated:
-				b.WriteString("repeated ")
-			case f.Optional:
-				b.WriteString("optional ")
+			if label := f.Label(); label != "" {
+				b.WriteString(label)
+				b.WriteByte(' ')
 			}
-			typ := f.Kind.String()
-			if f.MessageType != nil {
-				typ = "." + f.MessageType.Name()
-			}
-			fmt.Fprintf(&b, "%s %s = %d;\n", typ, f.Name, f.Number)
+			fmt.Fprintf(&b, "%s %s = %d;\n", f.TypeName(opts.Package), f.Name, f.Number)
 		}
 		b.WriteString("}\n")
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 func (d *Description) collect(m *message, seen map[string]reflect.Type) error {
@@ -141,4 +176,28 @@ type FieldDescription struct {
 	Repeated bool
 	// MessageType is the referenced named Go struct, or nil for a scalar field.
 	MessageType reflect.Type
+}
+
+// Label returns the proto3 field label, or an empty string for an unlabeled field.
+func (f *FieldDescription) Label() string {
+	switch {
+	case f.Repeated:
+		return "repeated"
+	case f.Optional:
+		return "optional"
+	default:
+		return ""
+	}
+}
+
+// TypeName returns the proto3 scalar name or an absolute message reference
+// in the given protobuf package. Pass an empty package for a package-less file.
+func (f *FieldDescription) TypeName(pkg string) string {
+	if f.MessageType == nil {
+		return f.Kind.String()
+	}
+	if pkg == "" {
+		return "." + f.MessageType.Name()
+	}
+	return "." + pkg + "." + f.MessageType.Name()
 }

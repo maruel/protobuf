@@ -16,3 +16,12 @@ Run `make verify` to check Go source, formatting, module files, release notes,
 and CI workflows. Run `make fix` to tidy module files and apply lint and formatting fixes.
 `make test` runs race tests with coverage and executes each benchmark once.
 The first lint run builds the pinned linter and its plugins.
+
+With `protoc` on PATH, run `make test-protoc` to compile generated schemas
+and compare encodings in both directions. CI runs this check separately.
+Exact bytes are compared for fixed fixtures. Other valid encodings can
+differ in field order and packing.
+
+Run `go test -run '^$' -fuzz '^FuzzWireCompatibility$' -fuzztime 30s .`
+to compare decoding against the official Go protobuf runtime. The seed
+cases also run under `make test`.

@@ -91,13 +91,21 @@ func TestDescription(t *testing.T) {
 			t.Fatalf("message types = %v, want %v", got, want)
 		}
 	})
-	t.Run("Proto3", func(t *testing.T) {
+	t.Run("Schema", func(t *testing.T) {
 		t.Parallel()
-		d, err := protobuf.Describe(reflect.TypeFor[describeFirst](), reflect.TypeFor[describeSecond]())
+		first := reflect.TypeFor[describeFirst]()
+		shared := reflect.TypeFor[describeShared]()
+		d, err := protobuf.Describe(first)
 		if err != nil {
 			t.Fatal(err)
 		}
-		const want = `syntax = "proto3";
+		t.Run("empty options", func(t *testing.T) {
+			t.Parallel()
+			d, err := protobuf.Describe(reflect.TypeFor[describeFirst](), reflect.TypeFor[describeSecond]())
+			if err != nil {
+				t.Fatal(err)
+			}
+			const want = `syntax = "proto3";
 
 message describeFirst {
   optional sint32 delta = 1;
@@ -113,9 +121,71 @@ message describeSecond {
   repeated .describeShared shared = 1;
 }
 `
-		if got := d.Proto3(); got != want {
-			t.Fatalf("Proto3:\n%s\nwant:\n%s", got, want)
-		}
+			got, err := d.Schema(protobuf.SchemaOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("Schema:\n%s\nwant:\n%s", got, want)
+			}
+		})
+		t.Run("valid", func(t *testing.T) {
+			t.Parallel()
+			numbers := []int{536870911, 4}
+			got, err := d.Schema(protobuf.SchemaOptions{
+				Package:  "events.v1",
+				Reserved: map[reflect.Type][]int{first: {2}, shared: numbers},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const want = `syntax = "proto3";
+
+package events.v1;
+
+message describeFirst {
+  reserved 2;
+  optional sint32 delta = 1;
+  .events.v1.describeShared shared = 3;
+}
+
+message describeShared {
+  reserved 4, 536870911;
+  repeated bytes data = 1;
+  .events.v1.describeShared next = 2;
+}
+`
+			if got != want {
+				t.Fatalf("Schema:\n%s\nwant:\n%s", got, want)
+			}
+			if !slices.Equal(numbers, []int{536870911, 4}) {
+				t.Fatalf("Schema changed caller's reserved numbers: %v", numbers)
+			}
+		})
+		t.Run("error", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name string
+				opts protobuf.SchemaOptions
+				want string
+			}{
+				{"invalid identifier", protobuf.SchemaOptions{Package: "foo.3bar"}, "invalid package"},
+				{"empty segment", protobuf.SchemaOptions{Package: "foo..bar"}, "invalid package"},
+				{"unknown message", protobuf.SchemaOptions{Reserved: map[reflect.Type][]int{reflect.TypeFor[describeSecond](): {4}}}, "unknown protobuf message"},
+				{"duplicate", protobuf.SchemaOptions{Reserved: map[reflect.Type][]int{first: {2, 4, 2}}}, "duplicate reserved number 2"},
+				{"zero", protobuf.SchemaOptions{Reserved: map[reflect.Type][]int{first: {0}}}, "reserved number 0"},
+				{"too large", protobuf.SchemaOptions{Reserved: map[reflect.Type][]int{first: {1 << 29}}}, "reserved number 536870912"},
+				{"live field", protobuf.SchemaOptions{Reserved: map[reflect.Type][]int{shared: {2}}}, "field next uses reserved number 2"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					got, err := d.Schema(tc.opts)
+					if got != "" || err == nil || !strings.Contains(err.Error(), tc.want) {
+						t.Fatalf("Schema = %q, %v, want empty output and %q", got, err, tc.want)
+					}
+				})
+			}
+		})
 	})
 }
 

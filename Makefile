@@ -3,12 +3,13 @@
 
 GCL := custom-gcl$(if $(filter Windows_NT,$(OS)),.exe)
 
-.PHONY: help fix verify test
+.PHONY: help fix verify test test-protoc
 
 help:
-	@printf '%s\n' 'make fix     Tidy the module and apply lint and formatting fixes' \
-	               'make verify  Check Go source, module files, release notes, and CI workflows' \
-	               'make test    Run race tests, coverage, and benchmark smoke checks'
+	@printf '%s\n' 'make fix          Tidy the module and apply lint and formatting fixes' \
+	               'make verify       Check Go source, module files, release notes, and CI workflows' \
+	               'make test         Run race tests, coverage, and benchmark smoke checks' \
+	               'make test-protoc  Check wire compatibility (requires protoc on PATH)'
 
 # Build the linter with its plugins.
 $(GCL): .custom-gcl.yml Makefile go.mod
@@ -34,3 +35,6 @@ verify: $(GCL)
 test:
 	@go test -race -cover ./...
 	@go test -run '^$$' -bench . -benchtime=1x ./...
+
+test-protoc:
+	@go test -count=1 -tags=protoc -run '^TestProtoc$$' .

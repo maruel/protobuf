@@ -1,6 +1,7 @@
 # Static analysis and formatting rules for the Go code.
 version: "2"
 run:
+  build-tags: [protoc]
   allow-parallel-runners: true
   tests: true
 linters:
