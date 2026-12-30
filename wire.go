@@ -67,6 +67,9 @@ func (m *message) unmarshal(data []byte, dst reflect.Value) error {
 	if _, err := d.consume(m, data, v, nil); err != nil {
 		return err
 	}
+	if err := d.finishMessages(0); err != nil {
+		return err
+	}
 	dst.Set(v)
 	return nil
 }
@@ -84,6 +87,7 @@ func (m *message) fieldForNumber(num protowire.Number) *field {
 }
 
 type decoder struct {
+	pending     pendingMessages
 	strings     strings.Builder
 	depth       uint8
 	shortFields uint8
@@ -138,7 +142,7 @@ func (d *decoder) consume(m *message, b []byte, v reflect.Value, only *field) (b
 }
 
 func (d *decoder) consumeField(f *field, b []byte, actual protowire.Type, v reflect.Value) (int, error) {
-	wire := f.wireType()
+	wire := f.wire
 	if f.repeated && actual == protowire.BytesType && wire != protowire.BytesType {
 		packed, n := protowire.ConsumeBytes(b)
 		if n < 0 {
@@ -216,7 +220,7 @@ func (d *decoder) consumeValue(f *field, b []byte, v reflect.Value) (int, error)
 			if !utf8.Valid(x) {
 				return 0, errors.New("invalid UTF-8")
 			}
-			if f.custom {
+			if f.codec == textCodec {
 				u, _ := reflect.TypeAssert[encoding.TextUnmarshaler](v.Addr())
 				return n, u.UnmarshalText(x)
 			}
@@ -224,9 +228,17 @@ func (d *decoder) consumeValue(f *field, b []byte, v reflect.Value) (int, error)
 		case protoreflect.BytesKind:
 			v.SetBytes(bytes.Clone(x))
 		default: // MessageKind is the remaining length-delimited kind.
+			if f.message == nil {
+				return n, d.consumeMessage(f, x, v)
+			}
+			start := d.pending.count
 			d.depth++
 			_, err := d.consume(f.message, x, v, nil)
 			d.depth--
+			if err == nil && d.pending.count != start && f.repeated {
+				// Finish this complete message before growing its slice.
+				err = d.finishMessages(start)
+			}
 			if err != nil {
 				return 0, err
 			}
@@ -261,7 +273,36 @@ func (d *decoder) ownedString(b []byte) string {
 	return d.strings.String()[i:]
 }
 
+func (d *decoder) consumeMessage(f *field, b []byte, v reflect.Value) error {
+	if d.depth == maxMessageDepth {
+		return fmt.Errorf("protobuf: message nesting exceeds %d", maxMessageDepth)
+	}
+	if f.repeated {
+		u, _ := reflect.TypeAssert[MessageCodec](v.Addr())
+		return u.UnmarshalProto(b)
+	}
+	return d.pending.add(f, v, b)
+}
+
+func (d *decoder) finishMessages(start int) error {
+	for i := start; i < d.pending.count; i++ {
+		t := d.pending.at(i)
+		u, _ := reflect.TypeAssert[MessageCodec](t.dst.Addr())
+		if err := u.UnmarshalProto(t.body); err != nil {
+			return fmt.Errorf("protobuf: field %s: %w", t.field.name, err)
+		}
+		*t = pendingMessage{}
+	}
+	d.pending.count = start
+	return nil
+}
+
+type importedMessage struct {
+	name, path string
+}
+
 type field struct {
+	imported *importedMessage
 	name     string
 	number   protowire.Number
 	index    int
@@ -269,11 +310,12 @@ type field struct {
 	message  *message
 	optional bool
 	repeated bool
-	custom   bool
+	codec    fieldCodec
+	wire     protowire.Type
 }
 
 func (f *field) append(b []byte, v reflect.Value, depth int) ([]byte, error) {
-	wire := f.wireType()
+	wire := f.wire
 	if f.repeated {
 		if v.Len() == 0 {
 			return b, nil
@@ -316,6 +358,12 @@ func (f *field) append(b []byte, v reflect.Value, depth int) ([]byte, error) {
 	return f.appendValue(b, v, depth)
 }
 
+// A value receiver can append a non-addressable field without allocating
+// a pointer copy, even when only its pointer implements MessageCodec.
+type messageAppender interface {
+	AppendProto(dst []byte) ([]byte, error)
+}
+
 // marshaler returns v as M. For a field of type T, buildField verifies
 // that *T implements M.
 // Prefer the address to avoid boxing a copy for value receivers.
@@ -336,7 +384,7 @@ func marshaler[M any](v reflect.Value) M {
 func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error) {
 	switch f.kind {
 	case protoreflect.StringKind:
-		if f.custom {
+		if f.codec == textCodec {
 			m := marshaler[encoding.TextMarshaler](v)
 			text, err := m.MarshalText()
 			if err != nil {
@@ -356,7 +404,16 @@ func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error
 		return protowire.AppendBytes(b, v.Bytes()), nil
 	case protoreflect.MessageKind:
 		start := len(b)
-		b, err := f.message.append(append(b, 0), v, depth+1)
+		b = append(b, 0)
+		var err error
+		switch {
+		case f.message != nil:
+			b, err = f.message.append(b, v, depth+1)
+		case depth == maxMessageDepth:
+			return b, fmt.Errorf("protobuf: message nesting exceeds %d", maxMessageDepth)
+		default:
+			b, err = marshaler[messageAppender](v).AppendProto(b)
+		}
 		if err != nil {
 			return b, err
 		}
@@ -367,7 +424,7 @@ func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error
 }
 
 func (f *field) appendNumeric(b []byte, v reflect.Value) []byte {
-	if f.custom {
+	if f.codec == int64Codec {
 		m := marshaler[Int64Marshaler](v)
 		i := m.MarshalProtoInt64()
 		if f.kind == protoreflect.Sint64Kind {
@@ -407,8 +464,13 @@ func (f *field) isDefault(v reflect.Value) bool {
 
 // finishBytes fills the reserved length byte, expanding it for larger values.
 func finishBytes(b []byte, start int) []byte {
+	size := len(b) - start - 1
+	if size < 128 {
+		b[start] = byte(size) //nolint:gosec // The reserved byte precedes the payload.
+		return b
+	}
 	var buf [binary.MaxVarintLen64]byte
-	prefix := protowire.AppendVarint(buf[:0], uint64(len(b)-start-1)) //nolint:gosec // The reserved byte at start precedes the payload.
+	prefix := protowire.AppendVarint(buf[:0], uint64(size))
 	b[start] = prefix[0]
 	return slices.Insert(b, start+1, prefix[1:]...)
 }
@@ -469,7 +531,7 @@ func (f *field) setVarint(v reflect.Value, x uint64) error {
 	default: // Int64Kind uses the full wire width.
 		i = int64(x) //nolint:gosec // Interpret the wire bits as a two's-complement int64.
 	}
-	if f.custom {
+	if f.codec == int64Codec {
 		u, _ := reflect.TypeAssert[Int64Unmarshaler](v.Addr())
 		return u.UnmarshalProtoInt64(i)
 	}
@@ -492,3 +554,12 @@ func (f *field) wireType() protowire.Type {
 		return protowire.VarintType
 	}
 }
+
+type fieldCodec uint8
+
+const (
+	nativeCodec fieldCodec = iota
+	int64Codec
+	textCodec
+	messageCodec
+)

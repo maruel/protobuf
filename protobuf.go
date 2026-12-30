@@ -16,19 +16,22 @@
 // repeated bytes. Repeated numeric and Boolean fields use packed encoding.
 //
 // The int64 tag option uses [Int64Marshaler] and [Int64Unmarshaler] to
-// represent a custom value as int64 (sint64 with zigzag). The text option
+// represent a custom scalar as int64 (sint64 with zigzag). The text option
 // uses [encoding.TextMarshaler] and [encoding.TextUnmarshaler] for a UTF-8
-// string. Marshal methods may use value or pointer receivers. The pointer
+// string. The message option uses [MessageCodec] for a message defined in
+// another .proto file. Its Go type must have nonzero size.
+// Marshal methods may use value or pointer receivers. The pointer
 // must implement unmarshaling. Marshal methods must not modify the receiver.
 // For a slice other than a byte slice, the option applies to
 // each element, even when the slice type itself implements the codec.
 // Without these options, methods do not affect the wire format.
-// As with native scalars, a non-pointer Go zero value is omitted. Codecs must
-// map the protobuf default back to the Go zero value.
+// Custom scalars omit non-pointer Go zero values and must map the protobuf
+// default back to the Go zero value.
 //
 // Pointers to scalars and byte slices track explicit presence. A struct field
 // always encodes a submessage. A pointer to a struct omits the submessage when
-// nil. Repeated message elements may be values or non-nil pointers. Keep field
+// nil. The message option follows the same presence rules.
+// Repeated message elements may be values or non-nil pointers. Keep field
 // numbers and their wire types stable across revisions.
 //
 // [Writer] and [Reader] frame records over [io.Writer] and [io.Reader]. Each record
@@ -42,6 +45,7 @@ import (
 	"encoding"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"reflect"
 	"slices"
@@ -63,6 +67,22 @@ type Int64Marshaler interface {
 // Returning an error rejects the message.
 type Int64Unmarshaler interface {
 	UnmarshalProtoInt64(value int64) error
+}
+
+// MessageCodec implements a field tagged with message. The pointer to the
+// field type must implement all three methods.
+type MessageCodec interface {
+	// ProtoMessageType returns the fully qualified name without a leading
+	// dot and the relative .proto import path. It must be constant for the
+	// type and callable on a zero value. The schema caches the result.
+	ProtoMessageType() (fullName, importPath string)
+	// AppendProto appends the message body without its tag or length.
+	// It must preserve the existing bytes in dst.
+	AppendProto(dst []byte) ([]byte, error)
+	// UnmarshalProto decodes a complete body. Singular occurrences are
+	// concatenated in wire order. Validate the wire data and copy any
+	// retained bytes. Do not modify src.
+	UnmarshalProto(src []byte) error
 }
 
 // Append appends a struct's proto3 encoding to dst. Pass nil to start with an
@@ -175,6 +195,9 @@ func (m RawMessage) DecodeField[T any](number int, dst *T) (bool, error) {
 	var d decoder
 	present, err := d.consume(msg, m, value, f)
 	if err != nil || !present {
+		return false, err
+	}
+	if err := d.finishMessages(0); err != nil {
 		return false, err
 	}
 	v.Set(value)
@@ -318,11 +341,14 @@ func buildField(sf *reflect.StructField, index int, tag string, seen map[string]
 	}
 	f := field{name: sf.Name, number: num, index: index}
 	var named, zigzag bool
-	var codec string
 	for _, option := range parts[1:] {
 		switch {
-		case (option == "int64" || option == "text") && codec == "":
-			codec = option
+		case option == "int64" && f.codec == nativeCodec:
+			f.codec = int64Codec
+		case option == "text" && f.codec == nativeCodec:
+			f.codec = textCodec
+		case option == "message" && f.codec == nativeCodec:
+			f.codec = messageCodec
 		case option == "zigzag" && !zigzag:
 			zigzag = true
 		case strings.HasPrefix(option, "name=") && !named:
@@ -345,29 +371,46 @@ func buildField(sf *reflect.StructField, index int, tag string, seen map[string]
 	if pointer {
 		t = t.Elem()
 	}
-	switch codec {
-	case "int64":
-		ptr := reflect.PointerTo(t)
+	ptr := reflect.PointerTo(t)
+	switch f.codec {
+	case int64Codec:
 		if !ptr.Implements(reflect.TypeFor[Int64Marshaler]()) || !ptr.Implements(reflect.TypeFor[Int64Unmarshaler]()) {
 			return field{}, fmt.Errorf("int64 requires *%v to implement Int64Marshaler and Int64Unmarshaler", t)
 		}
 		f.kind = protoreflect.Int64Kind
-	case "text":
-		ptr := reflect.PointerTo(t)
+	case textCodec:
 		if !ptr.Implements(reflect.TypeFor[encoding.TextMarshaler]()) || !ptr.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
 			return field{}, fmt.Errorf("text requires *%v to implement encoding.TextMarshaler and encoding.TextUnmarshaler", t)
 		}
 		f.kind = protoreflect.StringKind
-	default:
+	case messageCodec:
+		codec, ok := reflect.TypeAssert[MessageCodec](reflect.New(t))
+		if !ok {
+			return field{}, fmt.Errorf("message requires *%v to implement MessageCodec", t)
+		}
+		name, path := codec.ProtoMessageType()
+		if !protoreflect.FullName(name).IsValid() {
+			return field{}, fmt.Errorf("invalid protobuf message name %q", name)
+		}
+		if !fs.ValidPath(path) || !strings.HasSuffix(path, ".proto") || strconv.Quote(path) != `"`+path+`"` {
+			return field{}, fmt.Errorf("invalid protobuf import path %q", path)
+		}
+		f.imported = &importedMessage{name: name, path: path}
+		f.kind = protoreflect.MessageKind
+	case nativeCodec:
 		f.kind = scalarKind(t)
 	}
-	f.custom = codec != ""
 	switch {
-	case !f.custom && t.Kind() == reflect.Struct:
+	case f.codec == nativeCodec && t.Kind() == reflect.Struct:
 		f.kind = protoreflect.MessageKind
 		f.message, err = buildMessage(t, seen)
 		if err != nil {
 			return field{}, err
+		}
+	case f.kind == protoreflect.MessageKind:
+		// Message fields already have presence and allow repeated pointers.
+		if t.Size() == 0 {
+			return field{}, fmt.Errorf("custom message type %v must have nonzero size to store a decoded value", t)
 		}
 	case f.kind == 0 || (pointer && f.repeated):
 		return field{}, fmt.Errorf("unsupported field type %v", sf.Type)
@@ -385,6 +428,7 @@ func buildField(sf *reflect.StructField, index int, tag string, seen map[string]
 			return field{}, errors.New("zigzag requires a signed integer")
 		}
 	}
+	f.wire = f.wireType()
 	return f, nil
 }
 

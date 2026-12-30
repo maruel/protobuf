@@ -23,6 +23,121 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 )
 
+type samplePair struct {
+	a int64
+	b int64
+}
+
+func (*samplePair) ProtoMessageType() (fullName, importPath string) {
+	return "fixtures.metrics.Pair", "metrics/pair.proto"
+}
+
+func (p *samplePair) AppendProto(dst []byte) ([]byte, error) {
+	if p.a != 0 {
+		dst = protowire.AppendVarint(append(dst, 8), uint64(p.a)) //nolint:gosec // Preserve the int64 bit pattern.
+	}
+	if p.b != 0 {
+		dst = protowire.AppendVarint(append(dst, 16), uint64(p.b)) //nolint:gosec // Preserve the int64 bit pattern.
+	}
+	return dst, nil
+}
+
+func (p *samplePair) UnmarshalProto(src []byte) error {
+	for len(src) != 0 {
+		num, typ, n := protowire.ConsumeField(src)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		if !num.IsValid() {
+			return errors.New("invalid field number")
+		}
+		if num == 1 || num == 2 {
+			if typ != protowire.VarintType {
+				return errors.New("expected varint")
+			}
+			_, _, tag := protowire.ConsumeTag(src)
+			value, _ := protowire.ConsumeVarint(src[tag:n])
+			if num == 1 {
+				p.a = int64(value) //nolint:gosec // Interpret the value as signed int64.
+			} else {
+				p.b = int64(value) //nolint:gosec // Interpret the value as signed int64.
+			}
+		}
+		src = src[n:]
+	}
+	return nil
+}
+
+type checkedPair struct {
+	pair    samplePair
+	decodes int
+}
+
+func (*checkedPair) ProtoMessageType() (fullName, importPath string) {
+	return "fixtures.audit.Pair", "audit/pair.proto"
+}
+
+func (p *checkedPair) AppendProto(dst []byte) ([]byte, error) {
+	dst, _ = p.pair.AppendProto(dst)
+	if p.pair.a == 7 {
+		return dst, errors.New("reserved sample")
+	}
+	return dst, nil
+}
+
+func (p *checkedPair) UnmarshalProto(src []byte) error {
+	p.decodes++
+	if err := p.pair.UnmarshalProto(src); err != nil {
+		return err
+	}
+	if p.pair.a == 7 {
+		return errors.New("reserved sample")
+	}
+	return nil
+}
+
+type alternatePair struct{ samplePair }
+
+func (*alternatePair) ProtoMessageType() (fullName, importPath string) {
+	return "fixtures.metrics.Alternate", "metrics/pair.proto"
+}
+
+type conflictingPair struct{ samplePair }
+
+func (*conflictingPair) ProtoMessageType() (fullName, importPath string) {
+	return "fixtures.metrics.Pair", "other/pair.proto"
+}
+
+type codecEvent struct {
+	First     samplePair     `protobuf:"1,message"`
+	Checked   checkedPair    `protobuf:"2,message"`
+	Maybe     *samplePair    `protobuf:"3,message"`
+	Samples   []*samplePair  `protobuf:"4,message"`
+	Alternate *alternatePair `protobuf:"5,message"`
+}
+
+type emptyCodec struct{}
+
+func (*emptyCodec) ProtoMessageType() (fullName, importPath string) {
+	return "fixtures.metrics.Pair", "metrics/pair.proto"
+}
+
+func (*emptyCodec) AppendProto(dst []byte) ([]byte, error) { return dst, nil }
+
+func (*emptyCodec) UnmarshalProto([]byte) error { return nil }
+
+type badCodecName struct{ samplePair }
+
+func (*badCodecName) ProtoMessageType() (fullName, importPath string) {
+	return "fixtures..Pair", "metrics/pair.proto"
+}
+
+type badCodecPath struct{ samplePair }
+
+func (*badCodecPath) ProtoMessageType() (fullName, importPath string) {
+	return "fixtures.metrics.Pair", "metrics/\"pair.proto"
+}
+
 type testMillis struct{ ms int64 } //nolint:recvcheck // Marshaling reads a value and unmarshaling updates its pointer.
 
 func (m testMillis) MarshalProtoInt64() int64 { return m.ms }
@@ -149,6 +264,12 @@ type recursiveEvent struct {
 	Next *recursiveEvent `protobuf:"1"`
 }
 
+type sampleSet struct {
+	Primary  *samplePair  `protobuf:"1,message,name=primary"`
+	Baseline samplePair   `protobuf:"2,message,name=baseline"`
+	Samples  []samplePair `protobuf:"3,message,name=samples"`
+}
+
 // Match the CAIC system statistics wire shape without importing a consumer.
 // Model a full five-minute active window on an eight-CPU host.
 type statsWindow struct {
@@ -252,6 +373,72 @@ func FuzzWireCompatibility(f *testing.F) {
 			!sameWireFloat(out.Get(md.Fields().ByNumber(4)).Float(), ref.Get(md.Fields().ByNumber(4)).Float()) ||
 			!sameWireFloat(out.Get(md.Fields().ByNumber(5)).Float(), ref.Get(md.Fields().ByNumber(5)).Float()) {
 			t.Fatalf("reference decoded Append(%x) as %v, want %v", encoded, out, ref)
+		}
+	})
+}
+
+func FuzzMessageCodecWireCompatibility(f *testing.F) {
+	files, err := protodesc.NewFiles(importedCodecDescriptors(f))
+	if err != nil {
+		f.Fatal(err)
+	}
+	d, err := files.FindDescriptorByName("sampleSet")
+	if err != nil {
+		f.Fatal(err)
+	}
+	msg, ok := d.(protoreflect.MessageDescriptor)
+	if !ok {
+		f.Fatalf("sampleSet is a %T, want message descriptor", d)
+	}
+	f.Add([]byte{})
+	f.Add([]byte{0x0a, 0, 0x12, 0, 0x1a, 0})            // Present zero and repeated zero messages.
+	f.Add([]byte{0x0a, 2, 8, 1, 0x0a, 2, 0x10, 7})      // Merge disjoint parts of a message.
+	f.Add([]byte{0x12, 2, 0x10, 1, 0x12, 2, 8, 2})      // Merge the value field too.
+	f.Add([]byte{0x1a, 1, 8})                           // Truncated field.
+	f.Add([]byte{0x1a, 2, 0x12, 0})                     // Wrong wire type for known field.
+	f.Add([]byte{0x1a, 2, 0x18, 1})                     // Unknown field inside a message.
+	f.Add([]byte{0x0a, 1, 8, 0x0a, 5, 29, 8, 1, 16, 1}) // One occurrence is malformed in isolation.
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if len(b) > 4096 {
+			return
+		}
+		ref := dynamicpb.NewMessage(msg)
+		opt := proto.UnmarshalOptions{DiscardUnknown: true}
+		refErr := opt.Unmarshal(b, ref)
+		strict := refErr == nil && rejectsWireTag(b, msg)
+		previous := sampleSet{
+			Primary:  &samplePair{a: 1},
+			Baseline: samplePair{a: 2},
+			Samples:  []samplePair{{a: 3}},
+		}
+		got := sampleSet{
+			Primary:  new(*previous.Primary),
+			Baseline: previous.Baseline,
+			Samples:  slices.Clone(previous.Samples),
+		}
+		err := Unmarshal(b, &got)
+		if (err != nil) != (refErr != nil || strict) {
+			t.Fatalf("Unmarshal(%x) = %v, reference = %v, stricter wire rules = %t", b, err, refErr, strict)
+		}
+		if err != nil {
+			if !reflect.DeepEqual(got, previous) {
+				t.Fatalf("Unmarshal(%x) changed destination on error: %+v", b, got)
+			}
+			return
+		}
+		encoded, err := Append(nil, &got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The non-pointer baseline field always encodes, even if absent on input.
+		ref.Mutable(msg.Fields().ByNumber(2))
+		want, err := (proto.MarshalOptions{Deterministic: true}).Marshal(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(encoded, want) {
+			t.Fatalf("Append after Unmarshal(%x) = %x, reference = %x", b, encoded, want)
 		}
 	})
 }
@@ -403,6 +590,27 @@ func TestAppend(t *testing.T) {
 	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
+		t.Run("imported messages", func(t *testing.T) {
+			t.Parallel()
+			in := codecEvent{Checked: checkedPair{pair: samplePair{b: 25}, decodes: 1}, Samples: []*samplePair{{}}}
+			// Value fields and the repeated zero element encode as messages.
+			want := []byte{10, 0, 18, 2, 16, 25, 34, 0}
+			for _, v := range []any{in, &in} {
+				got, err := Append(nil, v)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("Append(%T) = %x, %v, want %x", v, got, err, want)
+				}
+			}
+			in.Maybe = &samplePair{}
+			data, err := Append(nil, &in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got codecEvent
+			if err := Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, in) {
+				t.Fatalf("Unmarshal = %+v, %v, want %+v", got, err, in)
+			}
+		})
 		t.Run("pointer receiver codecs", func(t *testing.T) {
 			t.Parallel()
 			type batch struct {
@@ -498,6 +706,8 @@ func TestAppend(t *testing.T) {
 			v    any
 			err  string
 		}{
+			{name: "message marshal error", v: codecEvent{Checked: checkedPair{pair: samplePair{a: 7}}}, err: "Checked: reserved sample"},
+			{name: "nil repeated imported message", v: codecEvent{Samples: []*samplePair{nil}}, err: "Samples: nil message at index 0"},
 			{name: "text marshal error", v: ScalarEvent{Time: testMillis{2}, Code: testCode("!")}, err: "Code: reserved code"},
 			{name: "invalid custom UTF-8", v: ScalarEvent{Tags: []testCode{{0xff}}}, err: "Tags: invalid UTF-8"},
 			{name: "nil message", v: (*wireDetail)(nil), err: "expected a named struct or non-nil pointer"},
@@ -524,6 +734,71 @@ func TestUnmarshal(t *testing.T) {
 	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
+		t.Run("merge imported message fragments", func(t *testing.T) {
+			t.Parallel()
+			type nestedCodecs struct {
+				Event codecEvent   `protobuf:"1"`
+				Rows  []codecEvent `protobuf:"2"`
+			}
+			// The first occurrence has a reserved value. A later occurrence
+			// replaces it and preserves b. Decode each merged field once.
+			var data RawMessage
+			data = protowire.AppendBytes(append(data, 10), []byte{18, 4, 8, 7, 16, 3})
+			data = protowire.AppendBytes(append(data, 18), []byte{18, 2, 8, 2})
+			data = protowire.AppendBytes(append(data, 10), nil)
+			data = protowire.AppendBytes(append(data, 18), []byte{18, 2, 16, 4})
+			data = protowire.AppendBytes(append(data, 10), []byte{18, 2, 8, 0, 18, 0})
+			want := nestedCodecs{
+				Event: codecEvent{Checked: checkedPair{pair: samplePair{b: 3}, decodes: 1}},
+				Rows:  []codecEvent{{Checked: checkedPair{pair: samplePair{a: 2}, decodes: 1}}, {Checked: checkedPair{pair: samplePair{b: 4}, decodes: 1}}},
+			}
+			var got nestedCodecs
+			if err := Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("Unmarshal = %+v, %v, want %+v", got, err, want)
+			}
+			got.Rows = nil
+			if present, err := data.DecodeField(2, &got); !present || err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("DecodeField = %+v, %v, %v, want %+v", got, present, err, want)
+			}
+			got.Event.Checked = checkedPair{pair: samplePair{a: 9}}
+			if present, err := data.DecodeField(1, &got); !present || err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("DecodeField = %+v, %v, %v, want %+v", got, present, err, want)
+			}
+		})
+		t.Run("wide imported message", func(t *testing.T) {
+			t.Parallel()
+			type imports struct {
+				A    samplePair   `protobuf:"1,message"`
+				B    samplePair   `protobuf:"2,message"`
+				C    samplePair   `protobuf:"3,message"`
+				D    samplePair   `protobuf:"4,message"`
+				E    samplePair   `protobuf:"5,message"`
+				F    samplePair   `protobuf:"6,message"`
+				G    samplePair   `protobuf:"7,message"`
+				H    samplePair   `protobuf:"8,message"`
+				I    samplePair   `protobuf:"9,message"`
+				Rows []codecEvent `protobuf:"10"`
+			}
+			var data []byte
+			for i := range 9 {
+				data = protowire.AppendTag(data, protowire.Number(i+1), protowire.BytesType)
+				data = protowire.AppendBytes(data, []byte{8, byte(i + 1)})
+			}
+			data = append(data, 82, 4, 18, 2, 8, 2, 82, 4, 18, 2, 16, 4, 74, 2, 16, 3)
+			var got imports
+			if err := Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			want := imports{
+				A: samplePair{a: 1}, B: samplePair{a: 2}, C: samplePair{a: 3},
+				D: samplePair{a: 4}, E: samplePair{a: 5}, F: samplePair{a: 6},
+				G: samplePair{a: 7}, H: samplePair{a: 8}, I: samplePair{a: 9, b: 3},
+				Rows: []codecEvent{{Checked: checkedPair{pair: samplePair{a: 2}, decodes: 1}}, {Checked: checkedPair{pair: samplePair{b: 4}, decodes: 1}}},
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("Unmarshal = %+v, want %+v", got, want)
+			}
+		})
 		t.Run("custom scalars", func(t *testing.T) {
 			t.Parallel()
 			data := []byte{8, 150, 1, 18, 2, 3, 0, 16, 4, 24, 0, 34, 2, 'x', 'a', 42, 1, 'a', 50, 2, 'x', 'b', 50, 1, 'x'}
@@ -595,6 +870,35 @@ func TestUnmarshal(t *testing.T) {
 	})
 	t.Run("error", func(t *testing.T) {
 		t.Parallel()
+		t.Run("message decode errors preserve destination", func(t *testing.T) {
+			t.Parallel()
+			want := codecEvent{
+				First:   samplePair{a: 10},
+				Checked: checkedPair{pair: samplePair{a: 3}},
+				Maybe:   &samplePair{a: 9},
+			}
+			for _, tc := range []struct {
+				data RawMessage
+				err  string
+			}{
+				{RawMessage{18, 2, 8, 7}, "reserved sample"},
+				{RawMessage{18, 4, 8, 1, 16, 128}, "unexpected EOF"},
+				{RawMessage{18, 2, 10, 0}, "expected varint"},
+				{RawMessage{18, 1, 8, 18, 5, 29, 8, 1, 16, 1}, "unexpected EOF"}, // The joined payload appears valid.
+			} {
+				got := want
+				err := Unmarshal(tc.data, &got)
+				checkErrorContains(t, err, tc.err)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("Unmarshal(%x) changed destination to %+v", tc.data, got)
+				}
+				present, err := tc.data.DecodeField(2, &got)
+				checkErrorContains(t, err, tc.err)
+				if present || !reflect.DeepEqual(got, want) {
+					t.Fatalf("DecodeField(%x) = %+v, %v, %v", tc.data, got, present, err)
+				}
+			}
+		})
 		t.Run("custom scalars preserve destination", func(t *testing.T) {
 			t.Parallel()
 			for _, tc := range []struct {
@@ -764,6 +1068,49 @@ message schemaChild {
 		if got != want {
 			t.Fatalf("Schema:\n%s\nwant:\n%s", got, want)
 		}
+		t.Run("imported messages", func(t *testing.T) {
+			t.Parallel()
+			d, err := Describe(reflect.TypeFor[codecEvent]())
+			if err != nil {
+				t.Fatal(err)
+			}
+			msgs := slices.Collect(d.Messages())
+			if len(msgs) != 1 || msgs[0].Type != reflect.TypeFor[codecEvent]() {
+				t.Fatalf("Messages = %+v, want only codecEvent", msgs)
+			}
+			fields := slices.Collect(msgs[0].Fields())
+			want := FieldDescription{
+				Index:        3,
+				Name:         "Samples",
+				Number:       4,
+				Kind:         protoreflect.MessageKind,
+				Repeated:     true,
+				ImportedName: "fixtures.metrics.Pair",
+			}
+			if len(fields) != 5 || fields[3] != want {
+				t.Fatalf("Fields = %+v, want five fields, with %+v as the fourth", fields, want)
+			}
+			const schema = `syntax = "proto3";
+
+import "audit/pair.proto";
+import "metrics/pair.proto";
+
+message codecEvent {
+  .fixtures.metrics.Pair First = 1;
+  .fixtures.audit.Pair Checked = 2;
+  .fixtures.metrics.Pair Maybe = 3;
+  repeated .fixtures.metrics.Pair Samples = 4;
+  .fixtures.metrics.Alternate Alternate = 5;
+}
+`
+			got, err := d.Schema(SchemaOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != schema {
+				t.Fatalf("Schema:\n%s\nwant:\n%s", got, schema)
+			}
+		})
 		t.Run("empty message", func(t *testing.T) {
 			t.Parallel()
 			type emptyEvent struct{}
@@ -779,6 +1126,70 @@ message schemaChild {
 	})
 	t.Run("error", func(t *testing.T) {
 		t.Parallel()
+		t.Run("message codec declaration", func(t *testing.T) {
+			t.Parallel()
+			type conflictingCodec struct {
+				Value samplePair `protobuf:"1,message,int64"`
+			}
+			type zigzagCodec struct {
+				Value samplePair `protobuf:"1,message,zigzag"`
+			}
+			type missingCodec struct {
+				Value string `protobuf:"1,message"`
+			}
+			type invalidName struct {
+				Value badCodecName `protobuf:"1,message"`
+			}
+			type invalidPath struct {
+				Value badCodecPath `protobuf:"1,message"`
+			}
+			for _, tc := range []struct {
+				v   any
+				err string
+			}{
+				{conflictingCodec{}, `invalid or duplicate protobuf option "int64"`},
+				{zigzagCodec{}, "zigzag"},
+				{missingCodec{}, "MessageCodec"},
+				{invalidName{}, "fixtures..Pair"},
+				{invalidPath{}, "import path"},
+			} {
+				_, err := Describe(reflect.TypeOf(tc.v))
+				checkErrorContains(t, err, tc.err)
+			}
+		})
+		t.Run("conflicting imports", func(t *testing.T) {
+			t.Parallel()
+			type conflictingImports struct {
+				First  samplePair      `protobuf:"1,message"`
+				Second conflictingPair `protobuf:"2,message"`
+			}
+			got, err := Schema[conflictingImports]()
+			checkErrorContains(t, err, `conflicting imports for fixtures.metrics.Pair: "metrics/pair.proto" and "other/pair.proto"`)
+			if got != "" {
+				t.Fatalf("Schema returned %q alongside the error", got)
+			}
+		})
+		t.Run("import conflicts with local message", func(t *testing.T) {
+			t.Parallel()
+			type Pair struct{}
+			d, err := Describe(reflect.TypeFor[Pair](), reflect.TypeFor[codecEvent]())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := d.Schema(SchemaOptions{Package: "fixtures.metrics"})
+			checkErrorContains(t, err, `local message fixtures.metrics.Pair conflicts with import "metrics/pair.proto"`)
+			if got != "" {
+				t.Fatalf("Schema returned %q alongside the error", got)
+			}
+		})
+		t.Run("zero-sized Go type", func(t *testing.T) {
+			t.Parallel()
+			type unsupportedCodec struct {
+				Value emptyCodec `protobuf:"1,message"`
+			}
+			_, err := Describe(reflect.TypeFor[unsupportedCodec]())
+			checkErrorContains(t, err, "must have nonzero size")
+		})
 		type reserved struct {
 			Value int `protobuf:"19000"`
 		}
@@ -1176,12 +1587,16 @@ func TestRawMessage(t *testing.T) {
 }
 
 func BenchmarkAppend(b *testing.B) {
+	millis, messages, rows := benchmarkMessageCodecValues()
 	pointers := pointerEvent{Time: pointerMillis{150}, Code: pointerCode("a")}
 	scalars := ScalarEvent{Time: testMillis{150}, Code: testCode("a")}
 	for _, tc := range []struct {
 		name string
 		v    any
 	}{
+		{"millis", millis},
+		{"messageCodecs", messages},
+		{"messageCodecParents", rows},
 		{"pointerCodecs", &pointers},
 		{"pointerCodecsValue", pointers},
 		{"scalars", &scalars},
@@ -1229,6 +1644,29 @@ func BenchmarkAppend(b *testing.B) {
 }
 
 func BenchmarkUnmarshal(b *testing.B) {
+	millis, messages, rows := benchmarkMessageCodecValues()
+	for _, tc := range []struct {
+		name string
+		v    any
+	}{
+		{"millis", millis},
+		{"messageCodecs", messages},
+		{"messageCodecParents", rows},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data, err := Append(nil, tc.v)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				if err := Unmarshal(data, tc.v); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 	b.Run("event", func(b *testing.B) {
 		v := benchmarkWireEvent()
 		buf, err := Append(nil, &v)
@@ -1406,6 +1844,36 @@ message_type: {
 	return fd.Messages().ByName("wireEvent")
 }
 
+func importedCodecDescriptors(t testing.TB) *descriptorpb.FileDescriptorSet {
+	const schema = `
+file: {
+  name: "metrics/pair.proto"
+  package: "fixtures.metrics"
+  syntax: "proto3"
+  message_type: {
+    name: "Pair"
+    field: {name: "a" number: 1 type: TYPE_INT64}
+    field: {name: "b" number: 2 type: TYPE_INT64}
+  }
+}
+file: {
+  name: "fixture.proto"
+  syntax: "proto3"
+  dependency: "metrics/pair.proto"
+  message_type: {
+    name: "sampleSet"
+    field: {name: "primary" number: 1 type: TYPE_MESSAGE type_name: ".fixtures.metrics.Pair"}
+    field: {name: "baseline" number: 2 type: TYPE_MESSAGE type_name: ".fixtures.metrics.Pair"}
+    field: {name: "samples" number: 3 type: TYPE_MESSAGE type_name: ".fixtures.metrics.Pair" label: LABEL_REPEATED}
+  }
+}`
+	var ds descriptorpb.FileDescriptorSet
+	if err := prototext.Unmarshal([]byte(schema), &ds); err != nil {
+		t.Fatal(err)
+	}
+	return &ds
+}
+
 func wireFixture(t *testing.T) ([]byte, wireEvent) {
 	// Frozen bytes from protoc --encode=wireEvent using the corresponding
 	// proto3 scalar types, packed counts, and explicit optional fields.
@@ -1444,7 +1912,7 @@ func rejectsWireTag(b []byte, md protoreflect.MessageDescriptor) bool {
 		if fd := md.Fields().ByNumber(num); fd != nil {
 			var want protowire.Type
 			switch fd.Kind() {
-			case protoreflect.Int32Kind, protoreflect.Sint64Kind, protoreflect.BoolKind, protoreflect.Uint64Kind, protoreflect.Uint32Kind:
+			case protoreflect.Int32Kind, protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.BoolKind, protoreflect.Uint64Kind, protoreflect.Uint32Kind:
 				want = protowire.VarintType
 			case protoreflect.FloatKind:
 				want = protowire.Fixed32Type
@@ -1532,4 +2000,29 @@ func sameWireFloat(x, y float64) bool {
 	// Protobuf considers all NaNs equal. Compare the other bit patterns so
 	// the sign of zero is checked as well.
 	return math.Float64bits(x) == math.Float64bits(y) || (math.IsNaN(x) && math.IsNaN(y))
+}
+
+func benchmarkMessageCodecValues() (millis, messages, rows any) {
+	type scalarRows struct {
+		Values []int64 `protobuf:"1"`
+	}
+	type messageRows struct {
+		Values []samplePair `protobuf:"1,message"`
+	}
+	type messageRow struct {
+		Value samplePair `protobuf:"1,message"`
+	}
+	type messageParents struct {
+		Rows []messageRow `protobuf:"1"`
+	}
+	const count = 256
+	scalars := scalarRows{Values: make([]int64, count)}
+	pairs := messageRows{Values: make([]samplePair, count)}
+	parents := messageParents{Rows: make([]messageRow, count)}
+	for i := range count {
+		scalars.Values[i] = 1700000000000 + int64(i)
+		pairs.Values[i] = samplePair{a: 1700000000, b: int64(i) * 1000000}
+		parents.Rows[i] = messageRow{Value: pairs.Values[i]}
+	}
+	return &scalars, &pairs, &parents
 }

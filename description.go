@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -77,7 +78,28 @@ func (d *Description) Schema(opts SchemaOptions) (string, error) {
 			return "", fmt.Errorf("protobuf: reserved numbers for unknown protobuf message %v", t)
 		}
 	}
+	imports := make(map[string]string)
+	for _, m := range d.messages {
+		for i := range m.fields {
+			if ref := m.fields[i].imported; ref != nil {
+				if path, ok := imports[ref.name]; ok && path != ref.path {
+					return "", fmt.Errorf("protobuf: conflicting imports for %s: %q and %q", ref.name, path, ref.path)
+				}
+				imports[ref.name] = ref.path
+			}
+		}
+	}
+	if len(imports) != 0 {
+		b.WriteByte('\n')
+		for _, path := range slices.Compact(slices.Sorted(maps.Values(imports))) {
+			fmt.Fprintf(&b, "import %q;\n", path)
+		}
+	}
 	for m := range d.Messages() {
+		name := protoreflect.FullName(opts.Package).Append(protoreflect.Name(m.Type.Name()))
+		if path, ok := imports[string(name)]; ok {
+			return "", fmt.Errorf("protobuf: local message %s conflicts with import %q", name, path)
+		}
 		fmt.Fprintf(&b, "\nmessage %s {\n", m.Type.Name())
 		if numbers := opts.Reserved[m.Type]; len(numbers) != 0 {
 			b.WriteString("  reserved ")
@@ -152,6 +174,8 @@ func (m *MessageDescription) Fields() iter.Seq[FieldDescription] {
 			}
 			if f.message != nil {
 				d.MessageType = f.message.typ
+			} else if f.imported != nil {
+				d.ImportedName = f.imported.name
 			}
 			if !yield(d) {
 				return
@@ -174,8 +198,13 @@ type FieldDescription struct {
 	Optional bool
 	// Repeated reports whether the field has repeated cardinality.
 	Repeated bool
-	// MessageType is the referenced named Go struct, or nil for a scalar field.
+	// MessageType is the referenced named Go struct, or nil for scalars
+	// and imported messages.
 	MessageType reflect.Type
+
+	// ImportedName is the fully qualified name without a leading dot for
+	// an imported message. It is empty for local messages and scalars.
+	ImportedName string
 }
 
 // Label returns the proto3 field label, or an empty string for an unlabeled field.
@@ -190,9 +219,13 @@ func (f *FieldDescription) Label() string {
 	}
 }
 
-// TypeName returns the proto3 scalar name or an absolute message reference
-// in the given protobuf package. Pass an empty package for a package-less file.
+// TypeName returns the proto3 scalar name, an absolute reference to an imported
+// message, or an absolute reference in the given protobuf package. Pass an empty
+// package for a package-less file.
 func (f *FieldDescription) TypeName(pkg string) string {
+	if f.ImportedName != "" {
+		return "." + f.ImportedName
+	}
 	if f.MessageType == nil {
 		return f.Kind.String()
 	}

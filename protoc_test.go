@@ -119,6 +119,37 @@ Tags: ["xb", "x"]
 		}
 		checkProtoc(t, bin, dir, "ScalarEvent", input, want)
 	})
+	t.Run("imported messages", func(t *testing.T) {
+		t.Parallel()
+		s, err := Schema[sampleSet]()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		writeProtocSchema(t, dir, s)
+		ds := importedCodecDescriptors(t)
+		ds.File = ds.File[:1] // Supply the import. Have protoc compile the generated schema.
+		deps, err := proto.Marshal(ds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "imports.pb"), deps, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const input = `
+primary { a: -1 b: 9 }
+baseline { b: -5 }
+samples {}
+samples { a: -9223372036854775808 }
+samples { a: 9223372036854775807 b: 9 }
+`
+		want := sampleSet{
+			Primary:  &samplePair{a: -1, b: 9},
+			Baseline: samplePair{b: -5},
+			Samples:  []samplePair{{}, {a: math.MinInt64}, {a: math.MaxInt64, b: 9}},
+		}
+		checkProtoc(t, bin, dir, "sampleSet", input, want, "--proto_path=.", "--descriptor_set_in=imports.pb")
+	})
 	t.Run("package and reserved numbers", func(t *testing.T) {
 		t.Parallel()
 		desc, err := Describe(reflect.TypeFor[wireEvent]())
@@ -140,15 +171,7 @@ Tags: ["xb", "x"]
 		checkProtoc(t, bin, dir, "fixtures.api.wireEvent", `detail { code: 8 } empty {}`, wireEvent{Detail: &wireDetail{Code: 8}})
 
 		runProtoc(t, bin, dir, "--descriptor_set_out=fixture.pb", nil)
-		b, err := os.ReadFile(filepath.Join(dir, "fixture.pb")) //nolint:gosec // protoc wrote this file in t.TempDir.
-		if err != nil {
-			t.Fatal(err)
-		}
-		var ds descriptorpb.FileDescriptorSet
-		if err := proto.Unmarshal(b, &ds); err != nil {
-			t.Fatal(err)
-		}
-		files, err := protodesc.NewFiles(&ds)
+		files, err := protodesc.NewFiles(readProtocDescriptorSet(t, dir))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,14 +203,26 @@ Tags: ["xb", "x"]
 	})
 }
 
+func readProtocDescriptorSet(t *testing.T, dir string) *descriptorpb.FileDescriptorSet {
+	b, err := os.ReadFile(filepath.Join(dir, "fixture.pb")) //nolint:gosec // protoc wrote this file in t.TempDir.
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ds descriptorpb.FileDescriptorSet
+	if err := proto.Unmarshal(b, &ds); err != nil {
+		t.Fatal(err)
+	}
+	return &ds
+}
+
 func writeProtocSchema(t *testing.T, dir, schema string) {
 	if err := os.WriteFile(filepath.Join(dir, "fixture.proto"), []byte(schema), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func checkProtoc[T any](t *testing.T, bin, dir, message, input string, want T) T {
-	ref := runProtoc(t, bin, dir, "--encode="+message, []byte(input))
+func checkProtoc[T any](t *testing.T, bin, dir, message, input string, want T, flags ...string) T {
+	ref := runProtoc(t, bin, dir, "--encode="+message, []byte(input), flags...)
 	var got T
 	if err := Unmarshal(ref, &got); err != nil {
 		t.Fatalf("Unmarshal from protoc: %v", err)
@@ -205,8 +240,8 @@ func checkProtoc[T any](t *testing.T, bin, dir, message, input string, want T) T
 	return got
 }
 
-func runProtoc(t *testing.T, bin, dir, action string, input []byte) []byte {
-	c := exec.CommandContext(t.Context(), bin, action, "fixture.proto")
+func runProtoc(t *testing.T, bin, dir, action string, input []byte, flags ...string) []byte {
+	c := exec.CommandContext(t.Context(), bin, append([]string{action, "fixture.proto"}, flags...)...)
 	c.Dir = dir
 	c.Stdin = bytes.NewReader(input)
 	b, err := c.Output()
