@@ -67,7 +67,7 @@ func (m *message) unmarshal(data []byte, dst reflect.Value) error {
 	if _, err := d.consume(m, data, v, nil); err != nil {
 		return err
 	}
-	if err := d.finishMessages(0); err != nil {
+	if err := d.pending.finish(0); err != nil {
 		return err
 	}
 	dst.Set(v)
@@ -237,7 +237,7 @@ func (d *decoder) consumeValue(f *field, b []byte, v reflect.Value) (int, error)
 			d.depth--
 			if err == nil && d.pending.count != start && f.repeated {
 				// Finish this complete message before growing its slice.
-				err = d.finishMessages(start)
+				err = d.pending.finish(start)
 			}
 			if err != nil {
 				return 0, err
@@ -284,16 +284,68 @@ func (d *decoder) consumeMessage(f *field, b []byte, v reflect.Value) error {
 	return d.pending.add(f, v, b)
 }
 
-func (d *decoder) finishMessages(start int) error {
-	for i := start; i < d.pending.count; i++ {
-		t := d.pending.at(i)
-		u, _ := reflect.TypeAssert[MessageCodec](t.dst.Addr())
-		if err := u.UnmarshalProto(t.body); err != nil {
-			return fmt.Errorf("protobuf: field %s: %w", t.field.name, err)
-		}
-		*t = pendingMessage{}
+// A singular field may occur in multiple fragments of its enclosing message.
+// Borrow the first body. Only a second occurrence needs a private buffer.
+type pendingMessage struct {
+	field  *field
+	dst    reflect.Value
+	body   RawMessage
+	merged bool
+}
+
+// Repeated message elements finish their fields before the next append to
+// their slice. Most messages fit in the inline storage.
+type pendingMessages struct {
+	inline   [8]pendingMessage
+	overflow []pendingMessage
+	count    int
+}
+
+func (p *pendingMessages) at(i int) *pendingMessage {
+	if i < len(p.inline) {
+		return &p.inline[i]
 	}
-	d.pending.count = start
+	return &p.overflow[i-len(p.inline)]
+}
+
+func (p *pendingMessages) add(f *field, v reflect.Value, b RawMessage) error {
+	for i := p.count - 1; i >= 0; i-- {
+		m := p.at(i)
+		if m.field != f || m.dst != v {
+			continue
+		}
+		// A truncated field must not consume bytes from the next fragment.
+		// Check the borrowed first body only on the first merge.
+		if !m.merged {
+			if err := m.body.checkFraming(); err != nil {
+				return err
+			}
+			m.merged = true
+		}
+		if err := b.checkFraming(); err != nil {
+			return err
+		}
+		m.body = append(m.body, b...)
+		return nil
+	}
+	if p.count >= len(p.inline)+len(p.overflow) {
+		p.overflow = append(p.overflow, pendingMessage{})
+	}
+	*p.at(p.count) = pendingMessage{field: f, dst: v, body: slices.Clip(b)}
+	p.count++
+	return nil
+}
+
+func (p *pendingMessages) finish(start int) error {
+	for i := start; i < p.count; i++ {
+		m := p.at(i)
+		u, _ := reflect.TypeAssert[MessageCodec](m.dst.Addr())
+		if err := u.UnmarshalProto(m.body); err != nil {
+			return fmt.Errorf("protobuf: field %s: %w", m.field.name, err)
+		}
+		*m = pendingMessage{}
+	}
+	p.count = start
 	return nil
 }
 

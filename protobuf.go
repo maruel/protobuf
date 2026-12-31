@@ -197,7 +197,7 @@ func (m RawMessage) DecodeField[T any](number int, dst *T) (bool, error) {
 	if err != nil || !present {
 		return false, err
 	}
-	if err := d.finishMessages(0); err != nil {
+	if err := d.pending.finish(0); err != nil {
 		return false, err
 	}
 	v.Set(value)
@@ -254,6 +254,15 @@ func (m RawMessage) Unknown[T any]() iter.Seq2[Field, error] {
 			}
 		}
 	}
+}
+
+func (m RawMessage) checkFraming() error {
+	for _, err := range m.Iter() {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var messageCache sync.Map // map[reflect.Type]*message
