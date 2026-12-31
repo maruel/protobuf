@@ -18,7 +18,9 @@
 // The int64 tag option uses [Int64Marshaler] and [Int64Unmarshaler] to
 // represent a custom scalar as int64 (sint64 with zigzag). The text option
 // uses [encoding.TextMarshaler] and [encoding.TextUnmarshaler] for a UTF-8
-// string. The message option uses [MessageCodec] for a message defined in
+// string. It uses [encoding.TextAppender] when available, preferring a value
+// marshaler to copying a non-addressable field for a pointer-only appender.
+// The message option uses [MessageCodec] for a message defined in
 // another .proto file. Its Go type must have nonzero size.
 // Marshal methods may use value or pointer receivers. The pointer
 // must implement unmarshaling. Marshal methods must not modify the receiver.
@@ -392,6 +394,11 @@ func buildField(sf *reflect.StructField, index int, tag string, seen map[string]
 			return field{}, fmt.Errorf("text requires *%v to implement encoding.TextMarshaler and encoding.TextUnmarshaler", t)
 		}
 		f.kind = protoreflect.StringKind
+		f.textAppender = ptr.Implements(reflect.TypeFor[encoding.TextAppender]())
+		// Use the appender on a non-addressable value if no copy is needed or
+		// if the marshaler would also require an addressable copy.
+		f.textAppenderOnValue = f.textAppender &&
+			(t.Implements(reflect.TypeFor[encoding.TextAppender]()) || !t.Implements(reflect.TypeFor[encoding.TextMarshaler]()))
 	case messageCodec:
 		codec, ok := reflect.TypeAssert[MessageCodec](reflect.New(t))
 		if !ok {

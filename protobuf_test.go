@@ -192,6 +192,45 @@ func (c *pointerCode) UnmarshalText(b []byte) error {
 	return (*testCode)(c).UnmarshalText(b)
 }
 
+func (c *pointerCode) AppendText(b []byte) ([]byte, error) {
+	return appendCode(*c).AppendText(b)
+}
+
+type appendCode testCode
+
+func (c appendCode) MarshalText() ([]byte, error) {
+	return c.AppendText(nil)
+}
+
+func (c appendCode) AppendText(b []byte) ([]byte, error) {
+	if c == nil {
+		return b, nil
+	}
+	b = append(b, 'x')
+	if string(c) == "!" {
+		return b, errors.New("reserved code")
+	}
+	return append(b, c...), nil
+}
+
+func (c *appendCode) UnmarshalText(b []byte) error {
+	return (*testCode)(c).UnmarshalText(b)
+}
+
+type mixedAppendCode testCode //nolint:recvcheck // Value marshaling remains available when pointer appending needs a copy.
+
+func (c mixedAppendCode) MarshalText() ([]byte, error) {
+	return testCode(c).MarshalText()
+}
+
+func (c *mixedAppendCode) AppendText(b []byte) ([]byte, error) {
+	return appendCode(*c).AppendText(b)
+}
+
+func (c *mixedAppendCode) UnmarshalText(b []byte) error {
+	return (*testCode)(c).UnmarshalText(b)
+}
+
 type pointerEvent struct {
 	Time pointerMillis `protobuf:"1,int64"`
 	Code pointerCode   `protobuf:"2,text"`
@@ -588,6 +627,9 @@ func TestUnknownFields(t *testing.T) {
 
 func TestAppend(t *testing.T) {
 	t.Parallel()
+	type textEvent struct {
+		Codes []appendCode `protobuf:"1,text"`
+	}
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
 		t.Run("imported messages", func(t *testing.T) {
@@ -655,6 +697,24 @@ func TestAppend(t *testing.T) {
 				t.Fatalf("zero = %x, %v", b, err)
 			}
 		})
+		t.Run("text appender framing", func(t *testing.T) {
+			t.Parallel()
+			c := appendCode(strings.Repeat("a", 125) + "é")
+			v := textEvent{Codes: []appendCode{nil, c}}
+			want := append([]byte{0xff, 10, 0, 10, 128, 1, 'x'}, c...)
+			for _, size := range []int{1, len(want)} {
+				b := make([]byte, 1, size)
+				b[0] = 0xff
+				got, err := Append(b, v)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("Append with capacity %d = %x, %v, want %x", size, got, err, want)
+				}
+				var out textEvent
+				if err := Unmarshal(got[1:], &out); err != nil || !reflect.DeepEqual(out, v) {
+					t.Fatalf("Unmarshal = %+v, %v, want %+v", out, err, v)
+				}
+			}
+		})
 		t.Run("protoc", func(t *testing.T) {
 			t.Parallel()
 			want, v := wireFixture(t)
@@ -710,6 +770,8 @@ func TestAppend(t *testing.T) {
 			{name: "nil repeated imported message", v: codecEvent{Samples: []*samplePair{nil}}, err: "Samples: nil message at index 0"},
 			{name: "text marshal error", v: ScalarEvent{Time: testMillis{2}, Code: testCode("!")}, err: "Code: reserved code"},
 			{name: "invalid custom UTF-8", v: ScalarEvent{Tags: []testCode{{0xff}}}, err: "Tags: invalid UTF-8"},
+			{name: "text appender error", v: textEvent{Codes: []appendCode{appendCode("ok"), appendCode("!")}}, err: "Codes: reserved code"},
+			{name: "invalid text appender UTF-8", v: textEvent{Codes: []appendCode{appendCode("ok"), {0xff}}}, err: "Codes: invalid UTF-8"},
 			{name: "nil message", v: (*wireDetail)(nil), err: "expected a named struct or non-nil pointer"},
 			{name: "non-message value", v: true, err: "not a named struct"},
 			{name: "cyclic message", v: &cycle, err: "message nesting exceeds 100"},
@@ -1590,6 +1652,14 @@ func BenchmarkAppend(b *testing.B) {
 	millis, messages, rows := benchmarkMessageCodecValues()
 	pointers := pointerEvent{Time: pointerMillis{150}, Code: pointerCode("a")}
 	scalars := ScalarEvent{Time: testMillis{150}, Code: testCode("a")}
+	type appendEvent struct {
+		Code appendCode `protobuf:"1,text"`
+	}
+	type mixedAppendEvent struct {
+		Code mixedAppendCode `protobuf:"1,text"`
+	}
+	appender := appendEvent{Code: appendCode("abc123")}
+	mixed := mixedAppendEvent{Code: mixedAppendCode("abc123")}
 	for _, tc := range []struct {
 		name string
 		v    any
@@ -1599,6 +1669,10 @@ func BenchmarkAppend(b *testing.B) {
 		{"messageCodecParents", rows},
 		{"pointerCodecs", &pointers},
 		{"pointerCodecsValue", pointers},
+		{"textAppender", &appender},
+		{"textAppenderValue", appender},
+		{"mixedTextAppender", &mixed},
+		{"mixedTextAppenderValue", mixed},
 		{"scalars", &scalars},
 		{"scalarsValue", scalars},
 		{"event", new(benchmarkWireEvent())},

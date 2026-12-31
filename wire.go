@@ -354,16 +354,18 @@ type importedMessage struct {
 }
 
 type field struct {
-	imported *importedMessage
-	name     string
-	number   protowire.Number
-	index    int
-	kind     protoreflect.Kind
-	message  *message
-	optional bool
-	repeated bool
-	codec    fieldCodec
-	wire     protowire.Type
+	imported            *importedMessage
+	name                string
+	index               int
+	message             *message
+	number              protowire.Number
+	kind                protoreflect.Kind
+	wire                protowire.Type
+	optional            bool
+	repeated            bool
+	textAppender        bool
+	textAppenderOnValue bool
+	codec               fieldCodec
 }
 
 func (f *field) append(b []byte, v reflect.Value, depth int) ([]byte, error) {
@@ -437,15 +439,7 @@ func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error
 	switch f.kind {
 	case protoreflect.StringKind:
 		if f.codec == textCodec {
-			m := marshaler[encoding.TextMarshaler](v)
-			text, err := m.MarshalText()
-			if err != nil {
-				return b, err
-			}
-			if !utf8.Valid(text) {
-				return b, errors.New("invalid UTF-8")
-			}
-			return protowire.AppendBytes(b, text), nil
+			return f.appendText(b, v)
 		}
 		s := v.String()
 		if !utf8.ValidString(s) {
@@ -473,6 +467,28 @@ func (f *field) appendValue(b []byte, v reflect.Value, depth int) ([]byte, error
 	default:
 		return f.appendNumeric(b, v), nil
 	}
+}
+
+func (f *field) appendText(b []byte, v reflect.Value) ([]byte, error) {
+	if f.textAppenderOnValue || (f.textAppender && v.CanAddr()) {
+		start := len(b)
+		b, err := marshaler[encoding.TextAppender](v).AppendText(append(b, 0))
+		if err != nil {
+			return b, err
+		}
+		if !utf8.Valid(b[start+1:]) {
+			return b, errors.New("invalid UTF-8")
+		}
+		return finishBytes(b, start), nil
+	}
+	text, err := marshaler[encoding.TextMarshaler](v).MarshalText()
+	if err != nil {
+		return b, err
+	}
+	if !utf8.Valid(text) {
+		return b, errors.New("invalid UTF-8")
+	}
+	return protowire.AppendBytes(b, text), nil
 }
 
 func (f *field) appendNumeric(b []byte, v reflect.Value) []byte {
