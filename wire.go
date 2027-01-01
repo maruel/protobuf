@@ -593,7 +593,7 @@ func (f *field) setVarint(v reflect.Value, x uint64) error {
 	case protoreflect.Int32Kind:
 		i = int64(int32(x)) //nolint:gosec // Decode int32 from the low 32 bits, with sign extension.
 	case protoreflect.Sint32Kind:
-		i = int64(int32(protowire.DecodeZigZag(x))) //nolint:gosec // Interpret the decoded low 32 bits as a signed integer.
+		i = protowire.DecodeZigZag(x & math.MaxUint32)
 	case protoreflect.Sint64Kind:
 		i = protowire.DecodeZigZag(x)
 	default: // Int64Kind uses the full wire width.

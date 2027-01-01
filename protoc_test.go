@@ -92,6 +92,33 @@ empty {}
 			}
 			checkProtoc(t, bin, dir, "wireEvent", input, want)
 		})
+		t.Run("official runtime", func(t *testing.T) {
+			t.Parallel()
+			runProtoc(t, bin, dir, "--descriptor_set_out=fixture.pb", nil)
+			md := descriptorMessage(t, readProtocDescriptorSet(t, dir), "wireEvent")
+			t.Run("valid", func(t *testing.T) {
+				t.Parallel()
+				for _, c := range validWireCases() {
+					t.Run(c.name, func(t *testing.T) {
+						t.Parallel()
+						if refErr, err := checkWireCompatibility(t, c.wire, md); refErr != nil || err != nil {
+							t.Fatalf("rejected %x: official runtime = %v, Unmarshal = %v", c.wire, refErr, err)
+						}
+					})
+				}
+			})
+			t.Run("error", func(t *testing.T) {
+				t.Parallel()
+				for _, c := range malformedVarintCases() {
+					t.Run(c.name, func(t *testing.T) {
+						t.Parallel()
+						if refErr, _ := checkWireCompatibility(t, c.wire, md); refErr == nil {
+							t.Fatalf("official runtime accepted malformed varint in %x", c.wire)
+						}
+					})
+				}
+			})
+		})
 	})
 	t.Run("custom scalars", func(t *testing.T) {
 		t.Parallel()

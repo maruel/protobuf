@@ -344,21 +344,15 @@ const (
 )
 
 func FuzzWireCompatibility(f *testing.F) {
-	md := wireDescriptor(f)
+	md := wireDescriptor(f, "wireEvent")
 
 	f.Add([]byte{})
-	f.Add([]byte{
-		0x30, 0x01, // Unpacked count.
-		0x42, 0x02, 0x08, 0x05, // Detail.code.
-		0x32, 0x03, 0x00, 0x96, 0x01, // Packed counts, including a multibyte varint.
-		0x08, 0x06, // Counter, out of field-number order.
-		0x7b, 0x08, 0x07, 0x7c, // Unknown group.
-		0x42, 0x05, 0x12, 0x01, 'a', 0x18, 0x01, // Detail.text and an unknown nested field.
-		0x4a, 0x02, 0x08, 0x07, 0x4a, 0x00, // Repeated submessages, including an empty one.
-		0x30, 0x02, 0x32, 0x00, // Unpacked count followed by empty packed occurrence.
-		0x08, 0x09, // Duplicate counter.
-		0x52, 0x00, 0x5a, 0x00, 0x5a, 0x01, 0xff, 0x6a, 0x00, // Explicit empty and repeated values.
-	})
+	for _, c := range validWireCases() {
+		f.Add(c.wire)
+	}
+	for _, c := range malformedVarintCases() {
+		f.Add(c.wire)
+	}
 	f.Add([]byte{
 		0x08, 0xe5, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, // Negative counter.
 		0x10, 0x21, 0x18, 0x02, // Zigzag delta and noncanonical true.
@@ -380,55 +374,12 @@ func FuzzWireCompatibility(f *testing.F) {
 		if len(b) > 4096 {
 			return
 		}
-		ref := dynamicpb.NewMessage(md)
-		opt := proto.UnmarshalOptions{DiscardUnknown: true}
-		refErr := opt.Unmarshal(b, ref)
-		got := wireEvent{Counter: 7, Detail: &wireDetail{Code: 99}, Ignored: "previous value"}
-		err := Unmarshal(b, &got)
-		strict := refErr == nil && rejectsWireTag(b, md)
-		if (err != nil) != (refErr != nil || strict) {
-			t.Fatalf("Unmarshal(%x) = %v, reference = %v, stricter wire rules = %t", b, err, refErr, strict)
-		}
-		if err != nil {
-			want := wireEvent{Counter: 7, Detail: &wireDetail{Code: 99}, Ignored: "previous value"}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("Unmarshal(%x) changed destination on error: %+v", b, got)
-			}
-			return
-		}
-		checkWireEvent(t, &got, ref)
-
-		encoded, err := Append(nil, &got)
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := dynamicpb.NewMessage(md)
-		if err := proto.Unmarshal(encoded, out); err != nil {
-			t.Fatalf("reference rejected Append output %x: %v", encoded, err)
-		}
-		// A non-pointer message field always encodes, even if absent on input.
-		ref.Mutable(md.Fields().ByNumber(12))
-		if !proto.Equal(out, ref) ||
-			!sameWireFloat(out.Get(md.Fields().ByNumber(4)).Float(), ref.Get(md.Fields().ByNumber(4)).Float()) ||
-			!sameWireFloat(out.Get(md.Fields().ByNumber(5)).Float(), ref.Get(md.Fields().ByNumber(5)).Float()) {
-			t.Fatalf("reference decoded Append(%x) as %v, want %v", encoded, out, ref)
-		}
+		_, _ = checkWireCompatibility(t, b, md)
 	})
 }
 
 func FuzzMessageCodecWireCompatibility(f *testing.F) {
-	files, err := protodesc.NewFiles(importedCodecDescriptors(f))
-	if err != nil {
-		f.Fatal(err)
-	}
-	d, err := files.FindDescriptorByName("sampleSet")
-	if err != nil {
-		f.Fatal(err)
-	}
-	msg, ok := d.(protoreflect.MessageDescriptor)
-	if !ok {
-		f.Fatalf("sampleSet is a %T, want message descriptor", d)
-	}
+	msg := descriptorMessage(f, importedCodecDescriptors(f), "sampleSet")
 	f.Add([]byte{})
 	f.Add([]byte{0x0a, 0, 0x12, 0, 0x1a, 0})            // Present zero and repeated zero messages.
 	f.Add([]byte{0x0a, 2, 8, 1, 0x0a, 2, 0x10, 7})      // Merge disjoint parts of a message.
@@ -512,7 +463,7 @@ func TestUnknownFields(t *testing.T) {
 				0x81, 1, 0, 1, 2, 3, 4, 5, 6, 7, // Unknown fixed64.
 				0xf8, 0, 0x81, 0, // Unknown field 15 again, with an overlong tag and value.
 			}
-			md := wireDescriptor(t)
+			md := wireDescriptor(t, "wireEvent")
 			ref := dynamicpb.NewMessage(md)
 			if err := proto.Unmarshal(b, ref); err != nil {
 				t.Fatal(err)
@@ -927,6 +878,46 @@ func TestUnmarshal(t *testing.T) {
 			want := signedEvent{Delta: math.MinInt32, Counter: math.MinInt64}
 			if err := Unmarshal(data, &got); err != nil || got != want {
 				t.Fatalf("Unmarshal = %+v, %v, want %+v", got, err, want)
+			}
+		})
+		t.Run("sint32 wire width and packing", func(t *testing.T) {
+			t.Parallel()
+			type zigzagValues struct {
+				Deltas []int32 `protobuf:"1,zigzag"`
+			}
+			// Bits above the 32-bit wire width are discarded before zigzag
+			// decoding, in both unpacked and packed occurrences.
+			b := protowire.AppendVarint([]byte{0x08}, 1<<32|1)
+			packed := protowire.AppendVarint(nil, math.MaxUint32)
+			packed = protowire.AppendVarint(packed, 1<<32)
+			packed = protowire.AppendVarint(packed, math.MaxUint32-1)
+			b = protowire.AppendBytes(append(b, 0x0a), packed)
+			b = protowire.AppendVarint(append(b, 0x08), 2)
+
+			md := wireDescriptor(t, "zigzagValues")
+			ref := dynamicpb.NewMessage(md)
+			if err := proto.Unmarshal(b, ref); err != nil {
+				t.Fatal(err)
+			}
+			list := ref.Get(md.Fields().ByNumber(1)).List()
+			want := make([]int32, list.Len())
+			for i := range want {
+				want[i] = int32(list.Get(i).Int()) //nolint:gosec // The descriptor specifies sint32.
+			}
+			var got zigzagValues
+			if err := Unmarshal(b, &got); err != nil || !slices.Equal(got.Deltas, want) {
+				t.Fatalf("Unmarshal(%x) = %v, %v, official runtime = %v", b, got.Deltas, err, want)
+			}
+			encoded, err := Append(nil, &got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonical, err := proto.Marshal(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(encoded, canonical) {
+				t.Fatalf("Append = %x, official runtime = %x", encoded, canonical)
 			}
 		})
 	})
@@ -1879,7 +1870,122 @@ func checkErrorContains(t *testing.T, err error, want string) {
 	}
 }
 
-func wireDescriptor(t testing.TB) protoreflect.MessageDescriptor {
+type wireCase struct {
+	name string
+	wire []byte
+}
+
+func validWireCases() []wireCase {
+	limits := func(counter, delta, code uint64) []byte {
+		b := protowire.AppendVarint([]byte{0x08}, counter)
+		b = protowire.AppendVarint(append(b, 0x10), delta)
+		b = protowire.AppendVarint(append(b, 0x30), math.MaxUint64)
+		detail := protowire.AppendVarint([]byte{0x08}, code)
+		return protowire.AppendBytes(append(b, 0x42), detail)
+	}
+	return []wireCase{
+		{
+			name: "out of order, duplicates, and mixed packing",
+			wire: []byte{
+				0x30, 0x01, // Unpacked count.
+				0x42, 0x02, 0x08, 0x05, // Detail.code.
+				0x32, 0x03, 0x00, 0x96, 0x01, // Packed counts, including a multibyte varint.
+				0x08, 0x06, // Counter, out of field-number order.
+				0x7b, 0x08, 0x07, 0x7c, // Unknown group.
+				0x42, 0x05, 0x12, 0x01, 'a', 0x18, 0x01, // Detail.text and unknown field.
+				0x4a, 0x02, 0x08, 0x07, 0x4a, 0x00, // Repeated submessages, including an empty one.
+				0x30, 0x02, 0x32, 0x00, // Unpacked count followed by empty packed occurrence.
+				0x08, 0x09, // Duplicate counter.
+				0xf8, 0xff, 0xff, 0xff, 0x0f, 0x01, // Unknown varint at the largest field number.
+			},
+		},
+		{
+			name: "explicit defaults overwrite earlier values",
+			wire: []byte{
+				0x08, 7, 0x52, 1, 'x', 0x6a, 1, 0xff, // Initial scalar values.
+				0x62, 5, 0x08, 8, 0x12, 1, 'x', // Value submessage with both fields.
+				0x62, 0, 0x62, 2, 0x08, 0, // Empty fragment, then clear only its code.
+				0x6a, 0, 0x52, 0, 0x08, 0, // Explicit scalar defaults, out of order.
+				0x5a, 0, 0x5a, 1, 0xff, // Empty and nonempty repeated byte values.
+			},
+		},
+		{name: "signed minima and unsigned maxima", wire: limits(0xffffffff80000000, math.MaxUint64, math.MaxUint32)},
+		{name: "signed maxima", wire: limits(math.MaxInt32, math.MaxUint64-1, 0)},
+		{name: "32-bit fields use low bits", wire: limits(math.MaxUint64, 0, 1<<32|7)},
+	}
+}
+
+func malformedVarintCases() []wireCase {
+	// In a ten-byte varint only one bit remains in the final byte.
+	overflow := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2}
+	unterminated := bytes.Repeat([]byte{0x80}, 10)
+	return []wireCase{
+		{name: "truncated tag", wire: []byte{0x08, 1, 0x80}},
+		{name: "unterminated tag", wire: append([]byte{0x08, 1}, unterminated...)},
+		{name: "overflowing scalar", wire: append([]byte{0x08, 1, 0x10}, overflow...)},
+		{name: "overflowing length", wire: append([]byte{0x08, 1, 0x3a}, overflow...)},
+		{name: "overflowing packed element", wire: append([]byte{0x32, 11, 1}, overflow...)},
+		{name: "overflowing unknown value", wire: append([]byte{0x08, 1, 0x78}, overflow...)},
+		{name: "truncated varint in earlier fragment", wire: []byte{0x42, 2, 0x08, 0x80, 0x42, 2, 0x08, 1}},
+	}
+}
+
+// checkWireCompatibility compares both decoders and returns their errors.
+// Only a known tag with the wrong wire type can account for a difference.
+func checkWireCompatibility(t *testing.T, b []byte, md protoreflect.MessageDescriptor) (referenceErr, decodeErr error) {
+	ref := dynamicpb.NewMessage(md)
+	opt := proto.UnmarshalOptions{DiscardUnknown: true}
+	refErr := opt.Unmarshal(b, ref)
+	got := wireEvent{Counter: 7, Detail: &wireDetail{Code: 99}, Ignored: "previous value"}
+	err := Unmarshal(b, &got)
+	strict := refErr == nil && rejectsWireTag(b, md)
+	if (err != nil) != (refErr != nil || strict) {
+		t.Fatalf("Unmarshal(%x) = %v, reference = %v, stricter wire rules = %t", b, err, refErr, strict)
+	}
+	if err != nil {
+		want := wireEvent{Counter: 7, Detail: &wireDetail{Code: 99}, Ignored: "previous value"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("Unmarshal(%x) changed destination on error: %+v", b, got)
+		}
+		return refErr, err
+	}
+	checkWireEvent(t, &got, ref)
+
+	encoded, err := Append(nil, &got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := dynamicpb.NewMessage(md)
+	if err := proto.Unmarshal(encoded, out); err != nil {
+		t.Fatalf("reference rejected Append output %x: %v", encoded, err)
+	}
+	// A non-pointer message field always encodes, even if absent on input.
+	ref.Mutable(md.Fields().ByNumber(12))
+	if !proto.Equal(out, ref) ||
+		!sameWireFloat(out.Get(md.Fields().ByNumber(4)).Float(), ref.Get(md.Fields().ByNumber(4)).Float()) ||
+		!sameWireFloat(out.Get(md.Fields().ByNumber(5)).Float(), ref.Get(md.Fields().ByNumber(5)).Float()) {
+		t.Fatalf("reference decoded Append(%x) as %v, want %v", encoded, out, ref)
+	}
+	return nil, nil
+}
+
+func descriptorMessage(t testing.TB, ds *descriptorpb.FileDescriptorSet, name protoreflect.FullName) protoreflect.MessageDescriptor {
+	files, err := protodesc.NewFiles(ds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := files.FindDescriptorByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := d.(protoreflect.MessageDescriptor)
+	if !ok {
+		t.Fatalf("%s is a %T, want message descriptor", name, d)
+	}
+	return msg
+}
+
+func wireDescriptor(t testing.TB, name protoreflect.Name) protoreflect.MessageDescriptor {
 	const schema = `
 name: "wire_event.proto"
 syntax: "proto3"
@@ -1906,6 +2012,10 @@ message_type: {
   name: "wireDetail"
   field: {name: "code" number: 1 type: TYPE_UINT32}
   field: {name: "text" number: 2 type: TYPE_STRING}
+}
+message_type: {
+  name: "zigzagValues"
+  field: {name: "deltas" number: 1 type: TYPE_SINT32 label: LABEL_REPEATED}
 }`
 	var desc descriptorpb.FileDescriptorProto
 	if err := prototext.Unmarshal([]byte(schema), &desc); err != nil {
@@ -1915,7 +2025,7 @@ message_type: {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fd.Messages().ByName("wireEvent")
+	return fd.Messages().ByName(name)
 }
 
 func importedCodecDescriptors(t testing.TB) *descriptorpb.FileDescriptorSet {
