@@ -13,8 +13,8 @@ help:
 
 # Build the linter with its plugins.
 $(GCL): .custom-gcl.yml Makefile go.mod
-	@version=$$(awk '/^version: / {print $$2}' .custom-gcl.yml) && \
-		go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@"$$version" custom
+	@version=$$(go list -m -f '{{.Version}}' github.com/golangci/golangci-lint/v2) && \
+		go tool golangci-lint custom --version "$$version"
 
 fix: $(GCL)
 	@go mod tidy

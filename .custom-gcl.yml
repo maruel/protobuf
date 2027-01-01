@@ -1,5 +1,5 @@
 # Build the golangci-lint binary with the shared project linters.
-version: v2.16.0
+version: "2"
 plugins:
   - module: github.com/maruel/commentcheck
     version: v0.1.6
