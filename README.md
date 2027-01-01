@@ -1,5 +1,7 @@
 # protobuf in Go
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/maruel/protobuf.svg)](https://pkg.go.dev/github.com/maruel/protobuf)
+
 Define proto3 messages with Go struct tags. Use `page.Writer` and `page.Reader`
 to write and read individual Zstandard pages. The `page.StreamWriter` and
 `page.StreamReader` adapters let protobuf records span those pages.
